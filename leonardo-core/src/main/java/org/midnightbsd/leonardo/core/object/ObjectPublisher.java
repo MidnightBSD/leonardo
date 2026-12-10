@@ -37,13 +37,14 @@ public final class ObjectPublisher {
     private final ObjectMetadataStore metaStore;
     private final BucketMetadataStore bucketStore;
     private final ObjectPayloadStore payloadStore;
-    private final StripedLockManager locks = new StripedLockManager();
+    private final StripedLockManager locks;
 
     public ObjectPublisher(final ObjectMetadataStore metaStore, final BucketMetadataStore bucketStore,
                            final ObjectPayloadStore payloadStore) {
         this.metaStore = metaStore;
         this.bucketStore = bucketStore;
         this.payloadStore = payloadStore;
+        this.locks = metaStore.objectLocks();
     }
 
     /** Per-{@code bucket/key} locks shared by every service that rewrites object metadata. */

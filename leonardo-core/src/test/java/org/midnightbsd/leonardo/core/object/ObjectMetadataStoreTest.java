@@ -77,6 +77,62 @@ final class ObjectMetadataStoreTest {
     }
 
     @Test
+    void listsExistingKeysByPrefixAndMarker() throws Exception {
+        final var layout = new StorageLayout(tempDir);
+        final var writer = new AtomicFileWriter(false);
+        final var original = new ObjectMetadataStore(layout, writer);
+        for (final String key : List.of("a", "docs/report/part", "docs/report",
+                "docs/report-old", "docs/result", "z")) {
+            original.write("bucket", metadata(key, "payload", 1));
+        }
+
+        final var reopened = new ObjectMetadataStore(layout, writer);
+        final var first = reopened.list("bucket", "docs/report", null, 1, "a");
+        assertThat(first.objects()).extracting(ObjectMetadata::key).containsExactly("docs/report");
+        assertThat(first.truncated()).isTrue();
+        assertThat(first.nextKey()).isEqualTo("docs/report");
+
+        final var second = reopened.list("bucket", "docs/report", null, 10, first.nextKey());
+        assertThat(second.objects()).extracting(ObjectMetadata::key)
+                .containsExactly("docs/report-old", "docs/report/part");
+        assertThat(second.truncated()).isFalse();
+        assertThat(reopened.list("bucket", "docs/report", null, 10, "z").objects()).isEmpty();
+
+        final var grouped = reopened.list("bucket", "docs/", "/", 10, null);
+        assertThat(grouped.objects()).extracting(ObjectMetadata::key)
+                .containsExactly("docs/report", "docs/report-old", "docs/result");
+        assertThat(grouped.commonPrefixes()).containsExactly("docs/report/");
+    }
+
+    @Test
+    void keepsWarmListingsCurrentAfterWritesAndDeletes() throws Exception {
+        final var store = new ObjectMetadataStore(new StorageLayout(tempDir), new AtomicFileWriter(false));
+        assertThat(store.list("bucket", "docs/", null, 10, null).objects()).isEmpty();
+
+        store.write("bucket", metadata("docs/report", "payload", 1));
+        store.write("bucket", metadata("docs/report", "new-payload", 2));
+        assertThat(store.list("bucket", "docs/", null, 10, null).objects())
+                .extracting(ObjectMetadata::size).containsExactly(2L);
+        assertThat(store.list("other-bucket", "docs/", null, 10, null).objects()).isEmpty();
+
+        store.write("bucket", metadata("docs/report", "", 0));
+        assertThat(store.list("bucket", null, "/", 10, null).commonPrefixes()).isEmpty();
+
+        store.write("bucket", metadata("docs/report", "restored-payload", 1));
+        assertThat(store.list("bucket", null, "/", 10, null).commonPrefixes()).containsExactly("docs/");
+
+        store.delete("bucket", "docs/report");
+        assertThat(store.list("bucket", "docs/", null, 10, null).objects()).isEmpty();
+        assertThat(store.list("bucket", null, "/", 10, null).commonPrefixes()).isEmpty();
+    }
+
+    private static ObjectMetadata metadata(final String key, final String objectId, final long size) {
+        final Instant now = Instant.parse("2026-10-31T00:00:00Z");
+        return new ObjectMetadata(key, objectId, size, "text/plain", "etag", now, now, "STANDARD",
+                List.of(), null, null, "private", false, null, null, null, null, null);
+    }
+
+    @Test
     void readVersionTreatsTheLiteralNullAsTheUnversionedId() throws Exception {
         final ObjectMetadataStore store = new ObjectMetadataStore(
                 new StorageLayout(tempDir), new AtomicFileWriter(false));
