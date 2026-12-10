@@ -84,7 +84,7 @@ Everything lives under the configured `base_dir` (default `/var/leonardo`). All 
 - **Object key → on-disk path**: keys can contain `/`, which S3 treats as a logical prefix. We do **not** mirror S3 keys into directory trees on disk; instead, each object's payload is stored flat under `buckets/<bucket>/data/<object-id>`, and the key → object-id mapping lives in the per-object YAML metadata file.
 - **Per-object metadata filename**: `<key-hash>.yaml` where `key-hash` is SHA-256 of the full key, hex-encoded. This avoids filesystem-name-length and special-character problems for keys.
 - **Caller-chosen object IDs**: see §6.
-- **Listing**: implemented by scanning `_meta/objects/` and reading the small YAML headers. For v1 this is acceptable; an in-memory index (rebuilt on startup) accelerates `ListObjectsV2`.
+- **Listing**: `ListObjects` and `ListObjectsV2` build a sorted index of live keys from `_meta/objects/`. Subsequent pages seek directly to the prefix or marker, and object metadata is loaded from YAML as needed. Object writes and deletes continue during the scan and update the index. Leonardo caches up to 16 buckets under an estimated memory budget of 64 MiB or one eighth of the maximum JVM heap, whichever is smaller. It uses the same limit for one in-progress index. Buckets that exceed the budget use a directory scan that keeps only one result page and a lookahead entry in memory. A failed scan leaves the index uncached so a later request can retry. Restart Leonardo after restoring or editing metadata on disk so it can rebuild the indexes.
 
 ---
 
