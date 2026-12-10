@@ -10,11 +10,14 @@ import org.junit.jupiter.api.io.TempDir;
 import org.midnightbsd.leonardo.storage.AtomicFileWriter;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class ObjectMetadataStoreTest {
 
@@ -124,6 +127,76 @@ final class ObjectMetadataStoreTest {
         store.delete("bucket", "docs/report");
         assertThat(store.list("bucket", "docs/", null, 10, null).objects()).isEmpty();
         assertThat(store.list("bucket", null, "/", 10, null).commonPrefixes()).isEmpty();
+    }
+
+    @Test
+    void retriesTheIndexAfterAnUnreadableMetadataFile() throws Exception {
+        final var layout = new StorageLayout(tempDir);
+        final var index = new ObjectKeyIndex(1024);
+        final var store = new ObjectMetadataStore(layout, new AtomicFileWriter(false), index);
+        store.write("bucket", metadata("first", "payload", 1));
+        Files.writeString(layout.objectMetaFile("bucket", "second"), "key: [");
+
+        assertThatThrownBy(() -> store.list("bucket", null, null, 10, null)).isInstanceOf(IOException.class);
+        assertThat(index.get("bucket")).isNull();
+
+        store.write("bucket", metadata("second", "payload", 1));
+        assertThat(store.list("bucket", null, null, 10, null).objects())
+                .extracting(ObjectMetadata::key).containsExactly("first", "second");
+        assertThat(index.get("bucket")).containsExactly("first", "second");
+    }
+
+    @Test
+    void publishesChangesMadeDuringAnIndexBuild() throws Exception {
+        final var index = new ObjectKeyIndex(2048);
+        final var store = new ObjectMetadataStore(new StorageLayout(tempDir), new AtomicFileWriter(false), index);
+        store.write("bucket", metadata("deleted", "payload", 1));
+        store.write("bucket", metadata("hidden", "payload", 1));
+
+        final var build = index.start("bucket");
+        build.add("deleted");
+        store.delete("bucket", "deleted");
+        store.write("bucket", metadata("hidden", "", 0));
+        build.add("hidden"); // a read that observed the old metadata before the write
+        store.write("bucket", metadata("created", "payload", 1));
+        index.publish(build);
+        index.finish(build);
+
+        assertThat(index.get("bucket")).containsExactly("created");
+    }
+
+    @Test
+    void listsAnOversizedBucketWithoutCachingItsKeys() throws Exception {
+        final var index = new ObjectKeyIndex(180);
+        final var store = new ObjectMetadataStore(new StorageLayout(tempDir), new AtomicFileWriter(false), index);
+        for (final String key : List.of("nested/a", "plain", "nested/b")) {
+            store.write("bucket", metadata(key, "payload", 1));
+        }
+
+        final var first = store.list("bucket", null, "/", 1, null);
+        assertThat(first.commonPrefixes()).containsExactly("nested/");
+        assertThat(first.objects()).isEmpty();
+        assertThat(first.nextKey()).isEqualTo("nested/");
+        assertThat(first.truncated()).isTrue();
+        assertThat(index.get("bucket")).isNull();
+
+        final var second = store.list("bucket", null, "/", 1, first.nextKey());
+        assertThat(second.commonPrefixes()).isEmpty();
+        assertThat(second.objects()).extracting(ObjectMetadata::key).containsExactly("plain");
+        assertThat(second.truncated()).isFalse();
+    }
+
+    @Test
+    void capsTheCombinedWeightOfCachedBuckets() throws Exception {
+        final var index = new ObjectKeyIndex(260);
+        final var store = new ObjectMetadataStore(new StorageLayout(tempDir), new AtomicFileWriter(false), index);
+        for (final String bucket : List.of("first", "second")) {
+            store.write(bucket, metadata("object", "payload", 1));
+            store.list(bucket, null, null, 10, null);
+        }
+
+        assertThat(index.get("first")).isNull();
+        assertThat(index.get("second")).containsExactly("object");
     }
 
     private static ObjectMetadata metadata(final String key, final String objectId, final long size) {

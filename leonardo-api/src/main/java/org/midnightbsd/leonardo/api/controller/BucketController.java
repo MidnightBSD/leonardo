@@ -411,7 +411,7 @@ public final class BucketController {
                 xml = S3Xml.listObjectsV2(
                         bucket, prefix, delimiter, maxKeys,
                         page.truncated(), continuationToken.isEmpty() ? null : continuationToken,
-                        nextToken, entries.size(), entries, cpEntries);
+                        nextToken, entries.size() + cpEntries.size(), entries, cpEntries);
             } else {
                 xml = S3Xml.listObjects(
                         bucket, prefix, marker, page.nextKey(), delimiter, maxKeys,

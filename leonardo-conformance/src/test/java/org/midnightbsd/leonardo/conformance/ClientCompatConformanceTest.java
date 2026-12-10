@@ -17,6 +17,7 @@ import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
@@ -81,6 +82,30 @@ final class ClientCompatConformanceTest extends ConformanceBase {
         assertThat(versions.deleteMarkers()).hasSize(1);
         assertThat(versions.deleteMarkers().get(0).key()).isEqualTo("doomed");
         assertThat(versions.versions()).extracting(ObjectVersion::key).containsExactly("doomed", "kept");
+    }
+
+    @Test
+    void commonPrefixesCountAgainstMaxKeysAndCanEndAPage() {
+        for (final String key : List.of("folder/a", "folder/b", "plain")) {
+            s3.putObject(r -> r.bucket(bucket).key(key), RequestBody.fromString("x"));
+        }
+
+        final var firstV2 = s3.listObjectsV2(r -> r.bucket(bucket).delimiter("/").maxKeys(1));
+        assertThat(firstV2.keyCount()).isEqualTo(1);
+        assertThat(firstV2.isTruncated()).isTrue();
+        assertThat(firstV2.commonPrefixes()).extracting(CommonPrefix::prefix).containsExactly("folder/");
+        assertThat(firstV2.contents()).isEmpty();
+        final var secondV2 = s3.listObjectsV2(r -> r.bucket(bucket).delimiter("/").maxKeys(1)
+                .continuationToken(firstV2.nextContinuationToken()));
+        assertThat(secondV2.commonPrefixes()).isEmpty();
+        assertThat(secondV2.contents()).extracting(S3Object::key).containsExactly("plain");
+
+        final var firstV1 = s3.listObjects(r -> r.bucket(bucket).delimiter("/").maxKeys(1));
+        assertThat(firstV1.nextMarker()).isEqualTo("folder/");
+        final var secondV1 = s3.listObjects(r -> r.bucket(bucket).delimiter("/").maxKeys(1)
+                .marker(firstV1.nextMarker()));
+        assertThat(secondV1.commonPrefixes()).isEmpty();
+        assertThat(secondV1.contents()).extracting(S3Object::key).containsExactly("plain");
     }
 
     @Test

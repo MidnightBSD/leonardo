@@ -12,6 +12,7 @@
 package org.midnightbsd.leonardo.core.object;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.midnightbsd.leonardo.storage.AtomicFileWriter;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
@@ -22,21 +23,17 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Base64;
-import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.NavigableSet;
 import java.util.Optional;
-import java.util.TreeSet;
-import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.TreeMap;
 
 /**
  * Reads and writes per-object YAML metadata files under
@@ -47,26 +44,24 @@ public final class ObjectMetadataStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(ObjectMetadataStore.class);
     private static final int DEFAULT_MAX_KEYS = 1000;
-    private static final int MAX_INDEXED_BUCKETS = 16;
 
     private final StorageLayout layout;
     private final AtomicFileWriter writer;
     private final ObjectMapper yaml = YamlMappers.get();
     private final StripedLockManager objectLocks = new StripedLockManager();
-    private final StripedLockManager indexLocks = new StripedLockManager();
-    private final Map<String, NavigableSet<String>> liveKeys = Collections.synchronizedMap(
-            new LinkedHashMap<>(MAX_INDEXED_BUCKETS, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(final Map.Entry<String, NavigableSet<String>> eldest) {
-                    return size() > MAX_INDEXED_BUCKETS;
-                }
-            });
+    private final ObjectKeyIndex liveKeys;
 
+    @Inject
     public ObjectMetadataStore(
             final StorageLayout layout,
             final AtomicFileWriter writer) {
+        this(layout, writer, new ObjectKeyIndex());
+    }
+
+    ObjectMetadataStore(final StorageLayout layout, final AtomicFileWriter writer, final ObjectKeyIndex liveKeys) {
         this.layout = layout;
         this.writer = writer;
+        this.liveKeys = liveKeys;
     }
 
     /** Shared with callers that hold the key lock across read-modify-write operations. */
@@ -78,9 +73,7 @@ public final class ObjectMetadataStore {
     public void write(final String bucket, final ObjectMetadata meta) throws IOException {
         final Path target = layout.objectMetaFile(bucket, meta.key());
         final var keyLock = objectLocks.lockFor(bucket + "/" + meta.key()).writeLock();
-        final var indexLock = indexLocks.lockFor(bucket).readLock();
         keyLock.lock();
-        indexLock.lock();
         try {
             writer.write(target, out -> {
                 try {
@@ -89,16 +82,8 @@ public final class ObjectMetadataStore {
                     throw new UncheckedIOException(ex);
                 }
             });
-            final var keys = liveKeys.get(bucket);
-            if (keys != null) {
-                if (meta.isDeleteMarker()) {
-                    keys.remove(meta.key());
-                } else {
-                    keys.add(meta.key());
-                }
-            }
+            liveKeys.update(bucket, meta.key(), !meta.isDeleteMarker());
         } finally {
-            indexLock.unlock();
             keyLock.unlock();
         }
     }
@@ -167,17 +152,11 @@ public final class ObjectMetadataStore {
     public void delete(final String bucket, final String key) throws IOException {
         final Path target = layout.objectMetaFile(bucket, key);
         final var keyLock = objectLocks.lockFor(bucket + "/" + key).writeLock();
-        final var indexLock = indexLocks.lockFor(bucket).readLock();
         keyLock.lock();
-        indexLock.lock();
         try {
             Files.deleteIfExists(target);
-            final var keys = liveKeys.get(bucket);
-            if (keys != null) {
-                keys.remove(key);
-            }
+            liveKeys.update(bucket, key, false);
         } finally {
-            indexLock.unlock();
             keyLock.unlock();
         }
     }
@@ -191,9 +170,9 @@ public final class ObjectMetadataStore {
      * Lists objects in the bucket, applying prefix filtering, delimiter grouping,
      * and pagination (marker or continuation-token based).
      *
-     * <p>The first listing scans the bucket to build a sorted index of live
-     * keys. Later listings seek to the prefix or marker and read metadata only
-     * for the matching objects needed to fill the page and detect truncation.
+     * <p>Once a bucket is indexed, listings seek to the prefix or marker and
+     * load YAML only for objects selected for the page. A scan retains at most
+     * one page plus one lookahead entry independently of the index budget.
      */
     public ListPage list(
             final String bucket,
@@ -202,86 +181,121 @@ public final class ObjectMetadataStore {
             final int maxKeys,
             final String startAfterKey) throws IOException {
 
-        final String keyPrefix = prefix == null ? "" : prefix;
-        var keys = indexedLiveKeys(bucket);
-        if (startAfterKey != null && !startAfterKey.isEmpty() && startAfterKey.compareTo(keyPrefix) >= 0) {
-            keys = keys.tailSet(startAfterKey, false);
-        } else if (!keyPrefix.isEmpty()) {
-            keys = keys.tailSet(keyPrefix, true);
-        }
-
         final int limit = maxKeys > 0 ? Math.min(maxKeys, DEFAULT_MAX_KEYS) : DEFAULT_MAX_KEYS;
+        final var selected = new ListingKeys(prefix == null ? "" : prefix, delimiter, startAfterKey, limit);
+        selectListingKeys(bucket, selected);
+
+        final boolean truncated = selected.hasLookahead();
+        if (truncated) {
+            selected.entries.pollLastEntry();
+        }
         final var objects = new ArrayList<ObjectMetadata>();
-        final var commonPrefixes = new TreeSet<String>();
-        boolean truncated = false;
-        String nextKey = null;
-
-        for (final String key : keys) {
-            if (!key.startsWith(keyPrefix)) {
-                break;
-            }
-
-            if (delimiter != null && !delimiter.isEmpty()) {
-                final int delimIdx = key.indexOf(delimiter, keyPrefix.length());
-                if (delimIdx >= 0) {
-                    commonPrefixes.add(key.substring(0, delimIdx + delimiter.length()));
-                    continue;
+        final var commonPrefixes = new ArrayList<String>();
+        for (final var entry : selected.entries.entrySet()) {
+            final String key = entry.getKey();
+            if (entry.getValue()) {
+                commonPrefixes.add(key);
+            } else {
+                final var meta = readListingMetadata(layout.objectMetaFile(bucket, key));
+                if (meta != null && key.equals(meta.key()) && !meta.isDeleteMarker()) {
+                    objects.add(meta);
                 }
             }
-
-            final var meta = read(bucket, key);
-            if (meta.isEmpty() || meta.get().isDeleteMarker()) {
-                continue;
-            }
-            if (objects.size() >= limit) {
-                truncated = true;
-                break;
-            }
-            objects.add(meta.get());
         }
-
-        if (truncated && !objects.isEmpty()) {
-            nextKey = objects.get(objects.size() - 1).key();
-        }
-
-        return new ListPage(objects, new ArrayList<>(commonPrefixes), truncated, nextKey);
+        return new ListPage(objects, commonPrefixes, truncated, truncated ? selected.entries.lastKey() : null);
     }
 
-    private NavigableSet<String> indexedLiveKeys(final String bucket) throws IOException {
-        final var cached = liveKeys.get(bucket);
-        if (cached != null) {
-            return cached;
+    private void selectListingKeys(final String bucket, final ListingKeys selected) throws IOException {
+        var keys = liveKeys.get(bucket);
+        if (keys == null) {
+            scanListingKeys(bucket, selected);
+            return;
         }
 
-        // Block metadata mutations while loading so the scan cannot lose a
-        // concurrent write or delete. Warm listings never take this lock.
-        final var lock = indexLocks.lockFor(bucket).writeLock();
-        lock.lock();
-        try {
-            final var existing = liveKeys.get(bucket);
-            if (existing != null) {
-                return existing;
+        final String marker = selected.marker;
+        if (marker != null && !marker.isEmpty() && marker.compareTo(selected.prefix) >= 0) {
+            keys = keys.tailSet(marker, false);
+        } else if (!selected.prefix.isEmpty()) {
+            keys = keys.tailSet(selected.prefix, true);
+        }
+        for (final String key : keys) {
+            if (!key.startsWith(selected.prefix)) {
+                break;
             }
-            final Path objectsDir = layout.bucketObjectsMetaDir(bucket);
-            final var keys = new ConcurrentSkipListSet<String>();
-            if (Files.exists(objectsDir)) {
-                try (DirectoryStream<Path> ds = Files.newDirectoryStream(objectsDir, "*.yaml")) {
-                    for (final Path path : ds) {
-                        try {
-                            final ObjectMetadata meta = yaml.readValue(path.toFile(), ObjectMetadata.class);
-                            if (meta != null && meta.key() != null && !meta.isDeleteMarker()) {
-                                keys.add(meta.key());
-                            }
-                        } catch (final IOException ex) {
-                            LOG.warn("Skipping unreadable object metadata '{}': {}", path, ex.getMessage());
+            selected.add(key);
+            if (selected.hasLookahead()) {
+                break;
+            }
+        }
+    }
+
+    private void scanListingKeys(final String bucket, final ListingKeys selected) throws IOException {
+        final Path objectsDir = layout.bucketObjectsMetaDir(bucket);
+        final var build = liveKeys.start(bucket);
+        try {
+            boolean complete = true;
+            try (DirectoryStream<Path> paths = Files.newDirectoryStream(objectsDir, "*.yaml")) {
+                for (final Path path : paths) {
+                    final var meta = readListingMetadata(path);
+                    if (meta == null) {
+                        // A concurrent delete may remove a directory entry before it is opened.
+                        complete = false;
+                    } else if (!meta.isDeleteMarker()) {
+                        if (build != null) {
+                            build.add(meta.key());
+                        }
+                        if (meta.key().startsWith(selected.prefix)) {
+                            selected.add(meta.key());
                         }
                     }
                 }
+            } catch (final NoSuchFileException ex) {
+                // A missing directory has no entries to return. Retry on the next listing.
+                return;
+            } catch (final DirectoryIteratorException ex) {
+                throw ex.getCause();
             }
-            liveKeys.put(bucket, keys);
-            return keys;
+            if (complete && build != null) {
+                liveKeys.publish(build);
+            }
         } finally {
-            lock.unlock();
+            liveKeys.finish(build);
+        }
+    }
+
+    private ObjectMetadata readListingMetadata(final Path path) throws IOException {
+        try (var input = Files.newInputStream(path)) {
+            final ObjectMetadata meta = yaml.readValue(input, ObjectMetadata.class);
+            if (meta == null || meta.key() == null) {
+                throw new IOException("Missing key in object metadata: " + path);
+            }
+            return meta;
+        } catch (final NoSuchFileException ex) {
+            return null;
+        }
+    }
+
+    /** Keeps the smallest page of distinct keys or common prefixes, plus one for truncation. */
+    private record ListingKeys(String prefix, String delimiter, String marker, int limit,
+                               TreeMap<String, Boolean> entries) {
+        private ListingKeys(final String prefix, final String delimiter, final String marker, final int limit) {
+            this(prefix, delimiter, marker, limit, new TreeMap<>());
+        }
+
+        private boolean hasLookahead() {
+            return entries.size() > limit;
+        }
+
+        private void add(final String key) {
+            final int end = delimiter == null || delimiter.isEmpty() ? -1 : key.indexOf(delimiter, prefix.length());
+            final String name = end < 0 ? key : key.substring(0, end + delimiter.length());
+            if (marker != null && !marker.isEmpty() && name.compareTo(marker) <= 0) {
+                return;
+            }
+            entries.put(name, end >= 0);
+            if (entries.size() > limit + 1) {
+                entries.pollLastEntry();
+            }
         }
     }
 
