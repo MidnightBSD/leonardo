@@ -935,7 +935,6 @@ public final class BucketController {
             final String keyMarker,
             final String versionIdMarker) {
         try {
-            bucketService.headBucket(bucket);
             final String owner = bucketService.getBucketMetadata(bucket).owner();
             final ObjectMetadataStore.ListVersionsPage page = objectService.listObjectVersions(
                     bucket,

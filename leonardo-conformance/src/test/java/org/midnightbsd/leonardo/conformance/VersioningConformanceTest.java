@@ -22,6 +22,7 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
@@ -121,6 +122,36 @@ final class VersioningConformanceTest extends ConformanceBase {
                 s3.listObjectVersions(r -> r.bucket(bucket).prefix(KEY));
         assertThat(versions.versions()).hasSize(3);
         assertThat(versions.versions()).allMatch(v -> v.key().equals(KEY));
+    }
+
+    @Test
+    void listObjectVersionsPagesAcrossACommonPrefixAndADeleteMarker() {
+        s3.deleteObject(r -> r.bucket(bucket).key("folder/hidden"));
+        final var version = s3.putObject(r -> r.bucket(bucket).key(KEY), RequestBody.fromString("v1"));
+        final var marker = s3.deleteObject(r -> r.bucket(bucket).key(KEY));
+
+        final var first = s3.listObjectVersions(r -> r.bucket(bucket).delimiter("/").maxKeys(1));
+        assertThat(first.commonPrefixes()).extracting(CommonPrefix::prefix).containsExactly("folder/");
+        assertThat(first.deleteMarkers()).isEmpty();
+        assertThat(first.versions()).isEmpty();
+        assertThat(first.isTruncated()).isTrue();
+        assertThat(first.nextKeyMarker()).isEqualTo("folder/");
+
+        final var second = s3.listObjectVersions(r -> r.bucket(bucket).delimiter("/").maxKeys(1)
+                .keyMarker(first.nextKeyMarker()).versionIdMarker(first.nextVersionIdMarker()));
+        assertThat(second.commonPrefixes()).isEmpty();
+        assertThat(second.deleteMarkers()).extracting(DeleteMarkerEntry::versionId).containsExactly(marker.versionId());
+        assertThat(second.versions()).isEmpty();
+        assertThat(second.isTruncated()).isTrue();
+        assertThat(second.nextKeyMarker()).isEqualTo(KEY);
+        assertThat(second.nextVersionIdMarker()).isEqualTo(marker.versionId());
+
+        final var third = s3.listObjectVersions(r -> r.bucket(bucket).delimiter("/").maxKeys(1)
+                .keyMarker(second.nextKeyMarker()).versionIdMarker(second.nextVersionIdMarker()));
+        assertThat(third.commonPrefixes()).isEmpty();
+        assertThat(third.deleteMarkers()).isEmpty();
+        assertThat(third.versions()).extracting(ObjectVersion::versionId).containsExactly(version.versionId());
+        assertThat(third.isTruncated()).isFalse();
     }
 
     // -------------------------------------------------------------------------
