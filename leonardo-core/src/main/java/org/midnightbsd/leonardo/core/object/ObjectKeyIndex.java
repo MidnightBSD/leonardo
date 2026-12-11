@@ -41,8 +41,9 @@ final class ObjectKeyIndex {
     }
 
     /** A single active build keeps the amount of temporary index state bounded. */
-    synchronized Build start(final String bucket) {
-        if (activeBuild != null || buckets.containsKey(bucket)) {
+    synchronized Build start(final String bucket, final boolean includeDeleteMarkers) {
+        final var cached = buckets.get(bucket);
+        if (activeBuild != null || (cached != null && !cached.needsBuild(includeDeleteMarkers))) {
             return null;
         }
         activeBuild = new Build(bucket, budget);
@@ -51,7 +52,7 @@ final class ObjectKeyIndex {
 
     synchronized void update(final String bucket, final String key, final KeyState state) {
         final var cached = buckets.get(bucket);
-        if (cached != null && cached.update(key, state, budget)) {
+        if (cached != null && cached.applyMutation(key, state, budget)) {
             trim();
         }
         if (activeBuild != null && activeBuild.bucket.equals(bucket)) {
@@ -67,12 +68,12 @@ final class ObjectKeyIndex {
         // read. Apply the latest committed state for each changed key.
         for (final var change : build.changes.entrySet()) {
             if (change.getValue() == KeyState.DELETED) {
-                build.result.update(change.getKey(), KeyState.DELETED, budget);
+                build.result.applyMutation(change.getKey(), KeyState.DELETED, budget);
             }
         }
         for (final var change : build.changes.entrySet()) {
             if (change.getValue() != KeyState.DELETED) {
-                build.result.update(change.getKey(), change.getValue(), budget);
+                build.result.applyMutation(change.getKey(), change.getValue(), budget);
             }
         }
         buckets.put(build.bucket, build.result);
@@ -132,6 +133,24 @@ final class ObjectKeyIndex {
         private NavigableSet<String> liveKeys = new ConcurrentSkipListSet<>();
         private long allBytes;
         private long liveBytes;
+        private boolean retryAll;
+        private boolean retryLive;
+
+        private boolean needsBuild(final boolean includeDeleteMarkers) {
+            return includeDeleteMarkers ? allKeys == null && retryAll : liveKeys == null && retryLive;
+        }
+
+        private boolean applyMutation(final String key, final KeyState state, final long budget) {
+            // An oversized view stays disabled until a mutation could reduce
+            // its footprint. Rebuild on demand, using the next listing's scan.
+            final boolean liveCouldShrink = state == KeyState.DELETE_MARKER
+                    && (liveKeys == null || liveKeys.contains(key));
+            if (state == KeyState.DELETED || liveCouldShrink) {
+                retryAll |= allKeys == null;
+                retryLive |= liveKeys == null;
+            }
+            return update(key, state, budget);
+        }
 
         private boolean update(final String key, final KeyState state, final long budget) {
             final long previousBytes = bytes();
@@ -142,10 +161,12 @@ final class ObjectKeyIndex {
             if (bytes() > budget) {
                 allKeys = null;
                 allBytes = 0;
+                retryAll = false;
             }
             if (liveBytes > budget) {
                 liveKeys = null;
                 liveBytes = 0;
+                retryLive = false;
             }
             return bytes() != previousBytes;
         }

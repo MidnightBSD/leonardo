@@ -32,8 +32,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.NavigableSet;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 import static org.midnightbsd.leonardo.core.object.ObjectKeyIndex.KeyState.DELETED;
 import static org.midnightbsd.leonardo.core.object.ObjectKeyIndex.KeyState.DELETE_MARKER;
@@ -158,8 +160,9 @@ public final class ObjectMetadataStore {
         final var keyLock = objectLocks.lockFor(bucket + "/" + key).writeLock();
         keyLock.lock();
         try {
-            Files.deleteIfExists(target);
-            keyIndex.update(bucket, key, DELETED);
+            if (Files.deleteIfExists(target)) {
+                keyIndex.update(bucket, key, DELETED);
+            }
         } finally {
             keyLock.unlock();
         }
@@ -187,7 +190,7 @@ public final class ObjectMetadataStore {
 
         final int limit = maxKeys > 0 ? Math.min(maxKeys, DEFAULT_MAX_KEYS) : DEFAULT_MAX_KEYS;
         final var selected = new ListingKeys(prefix == null ? "" : prefix, delimiter, startAfterKey, limit);
-        selectListingKeys(bucket, selected, false);
+        selectListingKeys(bucket, selected);
 
         final boolean truncated = selected.hasLookahead();
         if (truncated) {
@@ -209,21 +212,18 @@ public final class ObjectMetadataStore {
         return new ListPage(objects, commonPrefixes, truncated, truncated ? selected.entries.lastKey() : null);
     }
 
-    private void selectListingKeys(final String bucket, final ListingKeys selected,
-                                   final boolean includeDeleteMarkers) throws IOException {
-        var keys = keyIndex.get(bucket, includeDeleteMarkers);
+    private void selectListingKeys(final String bucket, final ListingKeys selected) throws IOException {
+        final var keys = keyIndex.get(bucket, false);
         if (keys == null) {
-            scanListingKeys(bucket, selected, includeDeleteMarkers);
+            scanListingMetadata(bucket, false, meta -> {
+                if (!meta.isDeleteMarker() && meta.key().startsWith(selected.prefix)) {
+                    selected.add(meta.key());
+                }
+            });
             return;
         }
 
-        final String marker = selected.marker;
-        if (marker != null && !marker.isEmpty() && marker.compareTo(selected.prefix) >= 0) {
-            keys = keys.tailSet(marker, false);
-        } else if (!selected.prefix.isEmpty()) {
-            keys = keys.tailSet(selected.prefix, true);
-        }
-        for (final String key : keys) {
+        for (final String key : seekKeys(keys, selected.prefix, selected.marker, false)) {
             if (!key.startsWith(selected.prefix)) {
                 break;
             }
@@ -234,26 +234,31 @@ public final class ObjectMetadataStore {
         }
     }
 
-    private void scanListingKeys(final String bucket, final ListingKeys selected,
-                                 final boolean includeDeleteMarkers) throws IOException {
+    private static NavigableSet<String> seekKeys(final NavigableSet<String> keys, final String prefix,
+                                                 final String marker, final boolean includeMarker) {
+        if (marker != null && !marker.isEmpty() && marker.compareTo(prefix) >= 0) {
+            return keys.tailSet(marker, includeMarker);
+        }
+        return prefix.isEmpty() ? keys : keys.tailSet(prefix, true);
+    }
+
+    private void scanListingMetadata(final String bucket, final boolean versionListing,
+                                     final Consumer<ObjectMetadata> visit) throws IOException {
         final Path objectsDir = layout.bucketObjectsMetaDir(bucket);
-        final var build = keyIndex.start(bucket);
+        final var build = keyIndex.start(bucket, versionListing);
         try {
             boolean complete = true;
             try (DirectoryStream<Path> paths = Files.newDirectoryStream(objectsDir, "*.yaml")) {
                 for (final Path path : paths) {
-                    final var meta = readListingMetadata(path);
+                    final var meta = versionListing ? readVersionListingMetadata(path) : readListingMetadata(path);
                     if (meta == null) {
-                        // A concurrent delete may remove a directory entry before it is opened.
+                        // A missing or unreadable file must not be omitted from a published index.
                         complete = false;
                     } else {
-                        final boolean deleteMarker = meta.isDeleteMarker();
                         if (build != null) {
-                            build.add(meta.key(), deleteMarker ? DELETE_MARKER : LIVE);
+                            build.add(meta.key(), meta.isDeleteMarker() ? DELETE_MARKER : LIVE);
                         }
-                        if ((includeDeleteMarkers || !deleteMarker) && meta.key().startsWith(selected.prefix)) {
-                            selected.add(meta.key());
-                        }
+                        visit.accept(meta);
                     }
                 }
             } catch (final NoSuchFileException ex) {
@@ -282,6 +287,19 @@ public final class ObjectMetadataStore {
         }
     }
 
+    private ObjectMetadata readVersionListingMetadata(final Path path) {
+        try {
+            return readListingMetadata(path);
+        } catch (final IOException ex) {
+            LOG.warn("Skipping unreadable object metadata '{}': {}", path, ex.getMessage());
+            return null;
+        }
+    }
+
+    private static int delimiterPosition(final String key, final String prefix, final String delimiter) {
+        return delimiter == null || delimiter.isEmpty() ? -1 : key.indexOf(delimiter, prefix.length());
+    }
+
     /** Keeps the smallest page of distinct keys or common prefixes, plus one for truncation. */
     private record ListingKeys(String prefix, String delimiter, String marker, int limit,
                                TreeMap<String, Boolean> entries) {
@@ -294,7 +312,7 @@ public final class ObjectMetadataStore {
         }
 
         private void add(final String key) {
-            final int end = delimiterPosition(key);
+            final int end = delimiterPosition(key, prefix, delimiter);
             final String name = end < 0 ? key : key.substring(0, end + delimiter.length());
             if (marker != null && !marker.isEmpty() && name.compareTo(marker) <= 0) {
                 return;
@@ -303,10 +321,6 @@ public final class ObjectMetadataStore {
             if (entries.size() > limit + 1) {
                 entries.pollLastEntry();
             }
-        }
-
-        private int delimiterPosition(final String key) {
-            return delimiter == null || delimiter.isEmpty() ? -1 : key.indexOf(delimiter, prefix.length());
         }
     }
 
@@ -344,95 +358,156 @@ public final class ObjectMetadataStore {
             final String versionIdMarker) throws IOException {
 
         final int limit = maxKeys > 0 ? Math.min(maxKeys, DEFAULT_MAX_KEYS) : DEFAULT_MAX_KEYS;
-        final var selected = new ListingKeys(prefix == null ? "" : prefix, delimiter, keyMarker, limit);
-        selectListingKeys(bucket, selected, true);
-
-        final var page = new VersionPageBuilder(limit);
-        // An explicit version cursor can leave older versions at the marker
-        // key. The regular key range starts strictly after that key.
-        if (keyMarker != null && !keyMarker.isEmpty() && versionIdMarker != null && !versionIdMarker.isEmpty()
-                && keyMarker.startsWith(selected.prefix) && selected.delimiterPosition(keyMarker) < 0
-                && !appendVersions(bucket, keyMarker, versionIdMarker, page)) {
-            return page.toPage(true);
-        }
-
-        for (final var entry : selected.entries.entrySet()) {
-            final boolean added = entry.getValue()
-                    ? page.addPrefix(entry.getKey()) : appendVersions(bucket, entry.getKey(), null, page);
-            if (!added) {
-                return page.toPage(true);
+        final var page = new VersionPageBuilder(prefix, delimiter, keyMarker, versionIdMarker, limit);
+        final var keys = keyIndex.get(bucket, true);
+        if (keys == null) {
+            // Select rows directly from the scan. Only healthy entries take up
+            // space in the bounded page, and their metadata is read once.
+            scanListingMetadata(bucket, true, meta -> {
+                final var candidate = page.candidate(meta.key());
+                if (candidate != null) {
+                    page.add(meta, candidate);
+                }
+            });
+        } else {
+            for (final String key : seekKeys(keys, page.prefix, keyMarker, page.versionMarker != null)) {
+                if (!key.startsWith(page.prefix)) {
+                    break;
+                }
+                final var candidate = page.candidate(key);
+                if (candidate != null) {
+                    final var meta = readVersionListingMetadata(layout.objectMetaFile(bucket, key));
+                    if (meta != null && key.equals(meta.key())) {
+                        page.add(meta, candidate);
+                        if (page.hasLookahead()) {
+                            break;
+                        }
+                    }
+                }
             }
         }
-        return page.toPage(false);
+        return page.toPage();
     }
 
-    private boolean appendVersions(final String bucket, final String key, final String versionMarker,
-                                   final VersionPageBuilder page) throws IOException {
-        final var meta = readListingMetadata(layout.objectMetaFile(bucket, key));
-        if (meta == null || !key.equals(meta.key())) {
-            return true;
+    private record VersionPosition(String key, int offset) implements Comparable<VersionPosition> {
+        @Override
+        public int compareTo(final VersionPosition other) {
+            final int byKey = key.compareTo(other.key);
+            return byKey == 0 ? Integer.compare(offset, other.offset) : byKey;
         }
-
-        if (versionMarker == null) {
-            final boolean deleteMarker = meta.isDeleteMarker();
-            if (!page.addVersion(new VersionEntry(key, meta.versionId(),
-                    deleteMarker ? "" : meta.etag(), deleteMarker ? 0 : meta.size(), deleteMarker, true,
-                    meta.lastModified(), meta.storageClass() != null ? meta.storageClass() : "STANDARD"))) {
-                return false;
-            }
-        }
-
-        if (meta.versions() == null || meta.versions().isEmpty()) {
-            return true;
-        }
-        final var history = new ArrayList<>(meta.versions());
-        history.sort(Comparator.comparing(ObjectMetadata.ObjectVersion::createdAt).reversed());
-        boolean seekingMarker = versionMarker != null && !sameVersionId(versionMarker, meta.versionId());
-        for (final var version : history) {
-            if (seekingMarker) {
-                seekingMarker = !sameVersionId(versionMarker, version.versionId());
-            } else if (!page.addVersion(new VersionEntry(key, version.versionId(), version.etag(), version.size(),
-                    version.deleteMarker(), false, version.createdAt(), "STANDARD"))) {
-                return false;
-            }
-        }
-        return true;
     }
+
+    private record VersionCandidate(VersionPosition position, boolean commonPrefix) {}
 
     private static final class VersionPageBuilder {
+        private final String prefix;
+        private final String delimiter;
+        private final String marker;
+        private final String versionMarker;
         private final int limit;
-        private final List<VersionEntry> versions = new ArrayList<>();
-        private final List<String> commonPrefixes = new ArrayList<>();
-        private String keyMarker;
-        private String versionMarker;
+        // A null value represents a common prefix. Keep at most limit + 1 rows.
+        private final TreeMap<VersionPosition, VersionEntry> entries = new TreeMap<>();
 
-        private VersionPageBuilder(final int limit) {
+        private VersionPageBuilder(final String prefix, final String delimiter, final String marker,
+                                   final String versionMarker, final int limit) {
+            this.prefix = prefix == null ? "" : prefix;
+            this.delimiter = delimiter;
+            this.marker = marker == null ? "" : marker;
+            this.versionMarker = versionMarker == null || versionMarker.isEmpty() ? null : versionMarker;
             this.limit = limit;
         }
 
-        private boolean addVersion(final VersionEntry version) {
-            if (versions.size() + commonPrefixes.size() >= limit) {
-                return false;
+        private VersionCandidate candidate(final String key) {
+            if (!key.startsWith(prefix)) {
+                return null;
             }
-            versions.add(version);
-            keyMarker = version.key();
-            versionMarker = version.versionId() == null ? "null" : version.versionId();
-            return true;
+            final int end = delimiterPosition(key, prefix, delimiter);
+            final String name = end < 0 ? key : key.substring(0, end + delimiter.length());
+            final int comparedToMarker = marker.isEmpty() ? 1 : name.compareTo(marker);
+            if (comparedToMarker < 0 || (comparedToMarker == 0 && (end >= 0 || versionMarker == null))) {
+                return null;
+            }
+            final var position = new VersionPosition(name, 0);
+            if (!canAdd(position) || entries.containsKey(position)) {
+                return null;
+            }
+            return new VersionCandidate(position, end >= 0);
         }
 
-        private boolean addPrefix(final String prefix) {
-            if (versions.size() + commonPrefixes.size() >= limit) {
-                return false;
+        private void add(final ObjectMetadata meta, final VersionCandidate candidate) {
+            if (candidate.commonPrefix()) {
+                addEntry(candidate.position(), null);
+                return;
             }
-            commonPrefixes.add(prefix);
-            keyMarker = prefix;
-            versionMarker = null;
-            return true;
+
+            final String key = meta.key();
+            final boolean resumeKey = key.equals(marker) && !marker.isEmpty();
+            if (!resumeKey) {
+                final boolean deleteMarker = meta.isDeleteMarker();
+                addEntry(candidate.position(), new VersionEntry(key, meta.versionId(),
+                        deleteMarker ? "" : meta.etag(), deleteMarker ? 0 : meta.size(), deleteMarker, true,
+                        meta.lastModified(), meta.storageClass() != null ? meta.storageClass() : "STANDARD"));
+            }
+
+            if (meta.versions() == null || meta.versions().isEmpty()) {
+                return;
+            }
+            final var history = new ArrayList<>(meta.versions());
+            history.sort(Comparator.comparing(ObjectMetadata.ObjectVersion::createdAt).reversed());
+            boolean seekingMarker = resumeKey && !sameVersionId(versionMarker, meta.versionId());
+            for (int i = 0; i < history.size(); i++) {
+                final var position = new VersionPosition(key, i + 1);
+                if (!canAdd(position)) {
+                    break;
+                }
+                final var version = history.get(i);
+                if (seekingMarker) {
+                    seekingMarker = !sameVersionId(versionMarker, version.versionId());
+                } else {
+                    addEntry(position, new VersionEntry(key, version.versionId(), version.etag(), version.size(),
+                            version.deleteMarker(), false, version.createdAt(), "STANDARD"));
+                }
+            }
         }
 
-        private ListVersionsPage toPage(final boolean truncated) {
+        private boolean canAdd(final VersionPosition position) {
+            return !hasLookahead() || position.compareTo(entries.lastKey()) < 0;
+        }
+
+        private boolean hasLookahead() {
+            return entries.size() > limit;
+        }
+
+        private void addEntry(final VersionPosition position, final VersionEntry version) {
+            entries.put(position, version);
+            if (entries.size() > limit + 1) {
+                entries.pollLastEntry();
+            }
+        }
+
+        private ListVersionsPage toPage() {
+            final boolean truncated = hasLookahead();
+            String keyMarker = null;
+            String versionIdMarker = null;
+            if (truncated) {
+                entries.pollLastEntry();
+                keyMarker = entries.lastKey().key();
+                final VersionEntry lastVersion = entries.lastEntry().getValue();
+                if (lastVersion != null) {
+                    versionIdMarker = lastVersion.versionId() == null ? "null" : lastVersion.versionId();
+                }
+            }
+            final var versions = new ArrayList<VersionEntry>();
+            final var commonPrefixes = new ArrayList<String>();
+            for (final var entry : entries.entrySet()) {
+                if (entry.getValue() == null) {
+                    commonPrefixes.add(entry.getKey().key());
+                } else {
+                    versions.add(entry.getValue());
+                }
+            }
             return new ListVersionsPage(versions, commonPrefixes, truncated,
-                    truncated ? keyMarker : null, truncated ? versionMarker : null);
+                    keyMarker, versionIdMarker);
         }
     }
 }

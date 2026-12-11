@@ -151,13 +151,60 @@ final class ObjectMetadataStoreTest {
     }
 
     @Test
+    void skipsUnreadableVersionsWithoutCachingAPartialScan() throws Exception {
+        final var layout = new StorageLayout(tempDir);
+        final var index = new ObjectKeyIndex(2048);
+        final var store = new ObjectMetadataStore(layout, new AtomicFileWriter(false), index);
+        store.write("bucket", metadata("a", "payload", 1));
+        store.write("bucket", metadata("c", "payload", 1));
+        Files.writeString(layout.objectMetaFile("bucket", "b"), "key: [");
+
+        final var first = store.listVersions("bucket", null, null, 1, null, null);
+        assertThat(first.versions()).extracting(ObjectMetadataStore.VersionEntry::key).containsExactly("a");
+        assertThat(first.truncated()).isTrue();
+        assertThat(index.get("bucket", true)).isNull();
+
+        final var second = store.listVersions("bucket", null, null, 1, first.nextKeyMarker(), first.nextVersionIdMarker());
+        assertThat(second.versions()).extracting(ObjectMetadataStore.VersionEntry::key).containsExactly("c");
+        assertThat(second.truncated()).isFalse();
+        assertThat(index.get("bucket", false)).isNull();
+
+        store.write("bucket", metadata("b", "payload", 1));
+        store.listVersions("bucket", null, null, 1, null, null);
+        assertThat(index.get("bucket", true)).containsExactly("a", "b", "c");
+    }
+
+    @Test
+    void versionPaginationLooksPastMissingAndUnreadableIndexedKeys() throws Exception {
+        final var layout = new StorageLayout(tempDir);
+        final var store = new ObjectMetadataStore(layout, new AtomicFileWriter(false));
+        for (final String key : List.of("a", "b", "c", "d", "e", "f")) {
+            store.write("bucket", metadata(key, "payload", 1));
+        }
+        store.listVersions("bucket", null, null, 1, null, null);
+
+        Files.delete(layout.objectMetaFile("bucket", "a"));
+        Files.delete(layout.objectMetaFile("bucket", "b"));
+        Files.writeString(layout.objectMetaFile("bucket", "c"), "key: [");
+
+        final var first = store.listVersions("bucket", null, null, 2, null, null);
+        assertThat(first.versions()).extracting(ObjectMetadataStore.VersionEntry::key).containsExactly("d", "e");
+        assertThat(first.truncated()).isTrue();
+        assertThat(first.nextKeyMarker()).isEqualTo("e");
+
+        final var last = store.listVersions("bucket", null, null, 2, first.nextKeyMarker(), first.nextVersionIdMarker());
+        assertThat(last.versions()).extracting(ObjectMetadataStore.VersionEntry::key).containsExactly("f");
+        assertThat(last.truncated()).isFalse();
+    }
+
+    @Test
     void publishesChangesMadeDuringAnIndexBuild() throws Exception {
         final var index = new ObjectKeyIndex(2048);
         final var store = new ObjectMetadataStore(new StorageLayout(tempDir), new AtomicFileWriter(false), index);
         store.write("bucket", metadata("deleted", "payload", 1));
         store.write("bucket", metadata("hidden", "payload", 1));
 
-        final var build = index.start("bucket");
+        final var build = index.start("bucket", false);
         build.add("deleted", LIVE);
         store.delete("bucket", "deleted");
         store.write("bucket", metadata("hidden", "", 0));
@@ -244,7 +291,7 @@ final class ObjectMetadataStoreTest {
     }
 
     @Test
-    void keepsTheLiveIndexWhenDeleteMarkersExceedTheSharedBudget() throws Exception {
+    void keepsTheLiveIndexAndRebuildsTheVersionIndexAfterABucketShrinks() throws Exception {
         final var index = new ObjectKeyIndex(500);
         final var store = new ObjectMetadataStore(new StorageLayout(tempDir), new AtomicFileWriter(false), index);
         store.write("bucket", metadata("live", "payload", 1));
@@ -257,6 +304,13 @@ final class ObjectMetadataStoreTest {
         assertThat(index.get("bucket", false)).containsExactly("live");
         assertThat(store.list("bucket", null, null, 10, null).objects())
                 .extracting(ObjectMetadata::key).containsExactly("live");
+
+        assertThat(index.start("bucket", true)).isNull();
+        store.delete("bucket", "first-marker");
+        assertThat(store.listVersions("bucket", null, null, 10, null, null).versions())
+                .extracting(ObjectMetadataStore.VersionEntry::key).containsExactly("live", "second-marker");
+        assertThat(index.get("bucket", true)).containsExactly("live", "second-marker");
+        assertThat(index.get("bucket", false)).containsExactly("live");
     }
 
     private static ObjectMetadata metadata(final String key, final String objectId, final long size) {
