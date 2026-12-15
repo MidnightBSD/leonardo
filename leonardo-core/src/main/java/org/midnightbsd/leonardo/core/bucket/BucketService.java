@@ -15,7 +15,6 @@ import io.micronaut.context.annotation.Value;
 import jakarta.inject.Singleton;
 import org.midnightbsd.leonardo.core.S3Exception;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
-import org.midnightbsd.leonardo.storage.lock.StripedLockManager;
 
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
@@ -38,7 +37,6 @@ public final class BucketService {
 
     private final BucketMetadataStore store;
     private final StorageLayout layout;
-    private final StripedLockManager locks = new StripedLockManager();
     private final String defaultRegion;
 
     public BucketService(
@@ -79,8 +77,8 @@ public final class BucketService {
                     "The specified location constraint is not valid: " + locationConstraint, 400);
         }
 
-        final var lock = locks.lockFor(name);
-        lock.writeLock().lock();
+        final var lock = store.writeLock(name);
+        lock.lock();
         try {
             if (store.exists(name)) {
                 throw S3Exception.bucketAlreadyExists(name);
@@ -111,7 +109,7 @@ public final class BucketService {
                     null);
             store.write(meta);
         } finally {
-            lock.writeLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -122,8 +120,8 @@ public final class BucketService {
      * @throws IOException  on filesystem errors
      */
     public void deleteBucket(final String name) throws IOException {
-        final var lock = locks.lockFor(name);
-        lock.writeLock().lock();
+        final var lock = store.writeLock(name);
+        lock.lock();
         try {
             if (!store.exists(name)) {
                 throw S3Exception.noSuchBucket(name);
@@ -134,7 +132,7 @@ public final class BucketService {
             // Delete entire bucket directory tree
             deleteTree(layout.bucketDir(name));
         } finally {
-            lock.writeLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -185,8 +183,8 @@ public final class BucketService {
     public BucketMetadata updateBucket(
             final String name,
             final UnaryOperator<BucketMetadata> updater) throws IOException {
-        final var lock = locks.lockFor(name);
-        lock.writeLock().lock();
+        final var lock = store.writeLock(name);
+        lock.lock();
         try {
             final BucketMetadata current = store.read(name)
                     .orElseThrow(() -> S3Exception.noSuchBucket(name));
@@ -199,7 +197,7 @@ public final class BucketService {
             store.write(updated);
             return updated;
         } finally {
-            lock.writeLock().unlock();
+            lock.unlock();
         }
     }
 

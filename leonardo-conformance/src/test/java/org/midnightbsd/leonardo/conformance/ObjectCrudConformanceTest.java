@@ -24,6 +24,7 @@ import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -31,6 +32,7 @@ import java.io.ByteArrayInputStream;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -262,6 +264,28 @@ final class ObjectCrudConformanceTest extends ConformanceBase {
 
         final ListObjectsV2Response list = s3.listObjectsV2(r -> r.bucket(bucket));
         assertThat(list.contents()).isEmpty();
+    }
+
+    @Test
+    void deleteObjectsEnforcesTheEntryLimitBeforeDeletingAnything() {
+        final List<ObjectIdentifier> objects = IntStream.rangeClosed(1, 1_001)
+                .mapToObj(i -> ObjectIdentifier.builder().key("batch-" + i).build())
+                .toList();
+        final String firstKey = objects.getFirst().key();
+        s3.putObject(r -> r.bucket(bucket).key(firstKey), RequestBody.fromBytes(BODY));
+
+        assertThatThrownBy(() -> s3.deleteObjects(r -> r.bucket(bucket).delete(d -> d.objects(objects))))
+                .isInstanceOfSatisfying(S3Exception.class, ex -> {
+                    assertThat(ex.statusCode()).isEqualTo(400);
+                    assertThat(ex.awsErrorDetails().errorCode()).isEqualTo("MalformedXML");
+                });
+        assertThat(s3.headObject(r -> r.bucket(bucket).key(firstKey)).contentLength()).isEqualTo((long) BODY.length);
+
+        final var accepted = s3.deleteObjects(r -> r.bucket(bucket).delete(d -> d.objects(objects.subList(0, 1_000))));
+        assertThat(accepted.deleted()).hasSize(1_000);
+        assertThat(accepted.errors()).isEmpty();
+        assertThatThrownBy(() -> s3.headObject(r -> r.bucket(bucket).key(firstKey)))
+                .isInstanceOf(NoSuchKeyException.class);
     }
 
     // -------------------------------------------------------------------------

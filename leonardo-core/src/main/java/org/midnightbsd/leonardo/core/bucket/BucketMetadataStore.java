@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.inject.Singleton;
 import org.midnightbsd.leonardo.storage.AtomicFileWriter;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
+import org.midnightbsd.leonardo.storage.lock.StripedLockManager;
 import org.midnightbsd.leonardo.yaml.YamlMappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,13 +28,14 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Reads and writes {@code bucket.yaml} files using atomic rename.
  *
  * <p>All methods are thread-safe: serialization is handled by the stateless
- * Jackson mapper; callers in {@link BucketService} acquire the appropriate
- * stripe lock before calling write operations.
+ * Jackson mapper. Bucket lifecycle and metadata updates share a write lock
+ * with readers that need the bucket configuration to remain stable.
  */
 @Singleton
 public final class BucketMetadataStore {
@@ -43,6 +45,7 @@ public final class BucketMetadataStore {
     private final StorageLayout layout;
     private final AtomicFileWriter writer;
     private final ObjectMapper yaml = YamlMappers.get();
+    private final StripedLockManager locks = new StripedLockManager();
 
     public BucketMetadataStore(
             final StorageLayout layout,
@@ -51,16 +54,31 @@ public final class BucketMetadataStore {
         this.writer = writer;
     }
 
+    /** Keeps bucket configuration and existence stable during a multi-object operation. */
+    public Lock readLock(final String bucket) {
+        return locks.lockFor(bucket).readLock();
+    }
+
+    Lock writeLock(final String bucket) {
+        return locks.lockFor(bucket).writeLock();
+    }
+
     /** Writes (or overwrites) the bucket metadata YAML atomically. */
     public void write(final BucketMetadata meta) throws IOException {
         final Path target = layout.bucketMetaFile(meta.name());
-        writer.write(target, out -> {
-            try {
-                yaml.writeValue(out, meta);
-            } catch (final IOException ex) {
-                throw new UncheckedIOException(ex);
-            }
-        });
+        final Lock lock = writeLock(meta.name());
+        lock.lock();
+        try {
+            writer.write(target, out -> {
+                try {
+                    yaml.writeValue(out, meta);
+                } catch (final IOException ex) {
+                    throw new UncheckedIOException(ex);
+                }
+            });
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Reads the bucket metadata. Returns empty if the bucket does not exist. */

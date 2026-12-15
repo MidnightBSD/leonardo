@@ -15,12 +15,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.model.DeletedObject;
 import software.amazon.awssdk.services.s3.model.GetObjectLegalHoldResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectLockConfigurationResponse;
 import software.amazon.awssdk.services.s3.model.ObjectLockEnabled;
 import software.amazon.awssdk.services.s3.model.ObjectLockLegalHold;
 import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
+import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
@@ -128,6 +130,34 @@ final class ObjectLockConformanceTest extends ConformanceBase {
 
         // Delete should now succeed
         s3.deleteObject(r -> r.bucket(lockedBucket).key("held2.txt").versionId(vid));
+    }
+
+    @Test
+    void batchDeleteReportsLegalHoldWithoutBlockingOtherEntries() {
+        final String heldKey = "held-batch.txt";
+        final String heldVersion = s3.putObject(r -> r.bucket(lockedBucket).key(heldKey),
+                RequestBody.fromString("held")).versionId();
+        final String freeKey = "free-batch.txt";
+        final String freeVersion = s3.putObject(r -> r.bucket(lockedBucket).key(freeKey),
+                RequestBody.fromString("free")).versionId();
+        s3.putObjectLegalHold(r -> r.bucket(lockedBucket).key(heldKey).versionId(heldVersion)
+                .legalHold(h -> h.status(ObjectLockLegalHoldStatus.ON)));
+
+        try {
+            final var result = s3.deleteObjects(r -> r.bucket(lockedBucket).delete(d -> d.objects(
+                    ObjectIdentifier.builder().key(heldKey).versionId(heldVersion).build(),
+                    ObjectIdentifier.builder().key(freeKey).versionId(freeVersion).build())));
+            assertThat(result.errors()).singleElement().satisfies(error -> {
+                assertThat(error.key()).isEqualTo(heldKey);
+                assertThat(error.code()).isEqualTo("AccessDenied");
+            });
+            assertThat(result.deleted()).extracting(DeletedObject::key).containsExactly(freeKey);
+            assertThat(s3.headObject(r -> r.bucket(lockedBucket).key(heldKey).versionId(heldVersion)).versionId())
+                    .isEqualTo(heldVersion);
+        } finally {
+            s3.putObjectLegalHold(r -> r.bucket(lockedBucket).key(heldKey).versionId(heldVersion)
+                    .legalHold(h -> h.status(ObjectLockLegalHoldStatus.OFF)));
+        }
     }
 
     // -------------------------------------------------------------------------

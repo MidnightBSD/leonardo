@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.UnaryOperator;
 
 /**
@@ -279,8 +280,12 @@ public final class ObjectService {
         ensureBucketExists(bucket);
         final BucketMetadata bucketMeta = bucketStore.read(bucket)
                 .orElseThrow(() -> S3Exception.noSuchBucket(bucket));
-        final BucketMetadata.VersioningStatus status = ObjectPublisher.versioningStatus(bucketMeta);
+        return deleteCurrentObject(bucket, key, bypassGovernance, ObjectPublisher.versioningStatus(bucketMeta));
+    }
 
+    private DeleteObjectResult deleteCurrentObject(
+            final String bucket, final String key, final boolean bypassGovernance,
+            final BucketMetadata.VersioningStatus status) throws IOException {
         final var lock = locks.lockFor(bucket + "/" + key);
         lock.writeLock().lock();
         try {
@@ -348,7 +353,11 @@ public final class ObjectService {
             final String bucket, final String key,
             final String versionId, final boolean bypassGovernance) throws IOException {
         ensureBucketExists(bucket);
+        return deleteVersion(bucket, key, versionId, bypassGovernance);
+    }
 
+    private boolean deleteVersion(final String bucket, final String key,
+                                  final String versionId, final boolean bypassGovernance) throws IOException {
         final var lock = locks.lockFor(bucket + "/" + key);
         lock.writeLock().lock();
         try {
@@ -422,7 +431,11 @@ public final class ObjectService {
     // -------------------------------------------------------------------------
 
     /** One entry of a DeleteObjects request; {@code versionId} null means "the current version". */
-    public record DeleteRef(String key, String versionId) {}
+    public record DeleteRef(String key, String versionId) {
+        private boolean targetsCurrentVersion() {
+            return versionId == null || versionId.isEmpty();
+        }
+    }
 
     /**
      * One successfully processed DeleteObjects entry.
@@ -446,21 +459,37 @@ public final class ObjectService {
      * DeleteObjects: each entry without a version id behaves like DeleteObject
      * (a delete marker in a versioned bucket); each entry with one removes that
      * version permanently, exactly like {@code DELETE ?versionId=}. Failures are
-     * reported per entry, never for the batch as a whole.
+     * reported per entry once the bucket has been located.
      */
     public DeleteResult deleteObjects(
             final String bucket, final List<DeleteRef> refs, final boolean bypassGovernance)
             throws IOException {
+        // Keep versioning and the bucket lifetime stable while reusing the
+        // configuration. Each entry still takes its own object-key lock.
+        final var lock = bucketStore.readLock(bucket);
+        lock.lock();
+        try {
+            return deleteBatch(bucket, refs, bypassGovernance);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private DeleteResult deleteBatch(final String bucket, final List<DeleteRef> refs, final boolean bypassGovernance) {
         ensureBucketExists(bucket);
-        final var deleted = new java.util.ArrayList<Deleted>();
-        final var errors = new java.util.ArrayList<DeleteError>();
+        final Optional<BucketMetadata.VersioningStatus> versioning = refs.stream().anyMatch(DeleteRef::targetsCurrentVersion)
+                ? bucketStore.read(bucket).map(ObjectPublisher::versioningStatus)
+                : Optional.empty();
+        final var deleted = new ArrayList<Deleted>();
+        final var errors = new ArrayList<DeleteError>();
         for (final DeleteRef ref : refs) {
             try {
-                if (ref.versionId() == null || ref.versionId().isEmpty()) {
-                    final DeleteObjectResult r = deleteObject(bucket, ref.key(), bypassGovernance);
+                if (ref.targetsCurrentVersion()) {
+                    final var status = versioning.orElseThrow(() -> S3Exception.noSuchBucket(bucket));
+                    final DeleteObjectResult r = deleteCurrentObject(bucket, ref.key(), bypassGovernance, status);
                     deleted.add(new Deleted(ref.key(), null, r.isDeleteMarker(), r.deleteMarkerVersionId()));
                 } else {
-                    final boolean wasMarker = deleteObjectVersion(bucket, ref.key(), ref.versionId(), bypassGovernance);
+                    final boolean wasMarker = deleteVersion(bucket, ref.key(), ref.versionId(), bypassGovernance);
                     deleted.add(new Deleted(ref.key(), ref.versionId(), wasMarker, null));
                 }
             } catch (final S3Exception ex) {

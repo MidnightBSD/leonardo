@@ -37,6 +37,8 @@ import java.util.List;
  */
 public record DeleteObjectsRequest(boolean quiet, List<ObjectRef> objects) {
 
+    private static final int MAX_OBJECTS = 1_000;
+
     /** One {@code <Object>} element; {@code versionId} is null when absent. */
     public record ObjectRef(String key, String versionId) {}
 
@@ -48,7 +50,7 @@ public record DeleteObjectsRequest(boolean quiet, List<ObjectRef> objects) {
     /**
      * Parses the request body.
      *
-     * @throws IllegalArgumentException if the XML is malformed or empty
+     * @throws IllegalArgumentException if the body is empty or contains too many object entries
      */
     public static DeleteObjectsRequest parse(final byte[] body)
             throws ParserConfigurationException, IOException, SAXException {
@@ -65,6 +67,11 @@ public record DeleteObjectsRequest(boolean quiet, List<ObjectRef> objects) {
         final var doc = factory.newDocumentBuilder()
                 .parse(new ByteArrayInputStream(body));
         final var root = doc.getDocumentElement();
+        final NodeList objectNodes = root.getElementsByTagName("Object");
+        final int objectCount = objectNodes.getLength();
+        if (objectCount > MAX_OBJECTS) {
+            throw new IllegalArgumentException("DeleteObjects accepts at most " + MAX_OBJECTS + " object entries");
+        }
 
         boolean quiet = false;
         final NodeList quietNodes = root.getElementsByTagName("Quiet");
@@ -72,9 +79,8 @@ public record DeleteObjectsRequest(boolean quiet, List<ObjectRef> objects) {
             quiet = "true".equalsIgnoreCase(quietNodes.item(0).getTextContent().trim());
         }
 
-        final var objects = new ArrayList<ObjectRef>();
-        final NodeList objectNodes = root.getElementsByTagName("Object");
-        for (int i = 0; i < objectNodes.getLength(); i++) {
+        final var objects = new ArrayList<ObjectRef>(objectCount);
+        for (int i = 0; i < objectCount; i++) {
             final var obj = (Element) objectNodes.item(i);
             final NodeList keyNodes = obj.getElementsByTagName("Key");
             if (keyNodes.getLength() > 0) {

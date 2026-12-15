@@ -39,11 +39,13 @@ import org.midnightbsd.leonardo.xml.DeleteObjectsRequest;
 import org.midnightbsd.leonardo.xml.S3Xml;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.xml.sax.SAXException;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
 import java.io.ByteArrayInputStream;
 import java.util.Optional;
 import java.io.IOException;
@@ -448,8 +450,19 @@ public final class BucketController {
                     "The specified method is not allowed against this resource.", null), 405);
         }
 
+        final DeleteObjectsRequest deleteReq;
         try {
-            final DeleteObjectsRequest deleteReq = DeleteObjectsRequest.parse(xmlBody);
+            deleteReq = DeleteObjectsRequest.parse(xmlBody);
+        } catch (final IllegalArgumentException ex) {
+            return s3Error(S3Xml.error("MalformedXML", ex.getMessage(), null), 400);
+        } catch (final SAXException ex) {
+            return s3Error(S3Xml.error("MalformedXML", "The DeleteObjects request was not well-formed XML.", null), 400);
+        } catch (final ParserConfigurationException | IOException ex) {
+            LOG.error("Could not parse DeleteObjects for bucket '{}'", bucket, ex);
+            return internalError();
+        }
+
+        try {
             final boolean bypass = "true".equalsIgnoreCase(
                     request.getHeaders().get("x-amz-bypass-governance-retention"));
             final ObjectService.DeleteResult result = objectService.deleteObjects(bucket,
