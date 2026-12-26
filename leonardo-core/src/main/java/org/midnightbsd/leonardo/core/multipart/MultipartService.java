@@ -27,11 +27,15 @@ import org.midnightbsd.leonardo.storage.lock.StripedLockManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -145,17 +149,8 @@ public final class MultipartService {
             final String uploadId,
             final int partNumber,
             final byte[] data) throws IOException {
-        validatePartNumber(partNumber);
-        final MultipartUpload upload = requireUpload(bucket, uploadId);
-        validateUploadKey(upload, key);
-
         final byte[] payload = data != null ? data : new byte[0];
-        final String etag = partStore.write(uploadId, partNumber, payload);
-
-        updateUploadWithPart(bucket, uploadId, new MultipartUpload.PartInfo(
-                partNumber, etag, payload.length, Instant.now()));
-
-        return etag;
+        return uploadPart(bucket, key, uploadId, partNumber, new ByteArrayInputStream(payload));
     }
 
     /** Streams a multipart part to storage so its size does not consume heap. */
@@ -165,10 +160,7 @@ public final class MultipartService {
         validatePartNumber(partNumber);
         final MultipartUpload upload = requireUpload(bucket, uploadId);
         validateUploadKey(upload, key);
-        final ObjectPayloadStore.WriteResult stored = partStore.write(uploadId, partNumber, data);
-        updateUploadWithPart(bucket, uploadId, new MultipartUpload.PartInfo(
-                partNumber, stored.etag(), stored.size(), Instant.now()));
-        return stored.etag();
+        return storePart(bucket, uploadId, partNumber, data).etag();
     }
 
     // -------------------------------------------------------------------------
@@ -246,11 +238,9 @@ public final class MultipartService {
         final ObjectPayloadStore.WriteResult stored;
         try (InputStream in = payloadStore.open(srcBucket, srcMeta.objectId())) {
             in.skipNBytes(start);
-            stored = partStore.write(uploadId, partNumber,
+            stored = storePart(bucket, uploadId, partNumber,
                     new BoundedInputStream(in, size == 0 ? 0 : end - start + 1));
         }
-        updateUploadWithPart(bucket, uploadId, new MultipartUpload.PartInfo(
-                partNumber, stored.etag(), stored.size(), Instant.now()));
         return new PartCopyResult(stored.etag(), stored.size(),
                 srcMeta.versionId() != null ? srcMeta.versionId() : (specificVersion ? "null" : null));
     }
@@ -288,7 +278,7 @@ public final class MultipartService {
 
         final MultipartUpload upload;
         final List<PartRef> ordered;
-        final var partPaths = new ArrayList<java.nio.file.Path>();
+        final var partPaths = new ArrayList<Path>();
         final var partEtags = new ArrayList<String>();
         final var uploadLock = locks.lockFor("mp:" + uploadId);
         uploadLock.writeLock().lock();
@@ -297,15 +287,14 @@ public final class MultipartService {
             validateUploadKey(upload, key);
             ordered = orderedParts(clientParts);
 
-            final Map<Integer, MultipartUpload.PartInfo> stored = new java.util.HashMap<>();
-            if (upload.parts() != null) {
-                upload.parts().forEach(pi -> stored.put(pi.partNumber(), pi));
-            }
+            final var legacyParts = legacyParts(upload);
             for (int i = 0; i < ordered.size(); i++) {
                 final PartRef part = ordered.get(i);
-                final MultipartUpload.PartInfo info = stored.get(part.partNumber());
-                final java.nio.file.Path p = partStore.partPath(uploadId, part.partNumber());
-                if (info == null || !java.nio.file.Files.exists(p)
+                final var stored = uploadStore.readPart(uploadId, part.partNumber()).orElse(null);
+                final var info = stored == null ? legacyParts.get(part.partNumber()) : stored.info();
+                final Path path = stored == null ? partStore.partPath(uploadId, part.partNumber())
+                        : partStore.payloadPath(uploadId, stored.payloadId());
+                if (info == null || !Files.exists(path)
                         || !etagMatches(part.etag(), info.etag())) {
                     throw invalidPart(part.partNumber());
                 }
@@ -315,7 +304,7 @@ public final class MultipartService {
                             + "Each part must be at least " + minPartSize
                             + " bytes in size, except the last part.", 400);
                 }
-                partPaths.add(p);
+                partPaths.add(path);
                 partEtags.add(info.etag());
             }
 
@@ -452,6 +441,7 @@ public final class MultipartService {
     // -------------------------------------------------------------------------
 
     public record ListPartsPage(
+            MultipartUpload upload,
             List<MultipartUpload.PartInfo> parts,
             boolean truncated,
             int nextPartNumberMarker) {}
@@ -465,23 +455,39 @@ public final class MultipartService {
             final String key,
             final String uploadId,
             final int partNumberMarker,
-            final int maxParts) {
-        final MultipartUpload upload = requireUpload(bucket, uploadId);
-        validateUploadKey(upload, key);
+            final int maxParts) throws IOException {
+        final var lock = locks.lockFor("mp:" + uploadId).readLock();
+        lock.lock();
+        try {
+            final MultipartUpload upload = requireUpload(bucket, uploadId);
+            validateUploadKey(upload, key);
+            if (partNumberMarker >= MAX_PART_NUMBER) {
+                return new ListPartsPage(upload, List.of(), false, 0);
+            }
+            final int limit = maxParts > 0 ? Math.min(maxParts, 1000) : 1000;
+            final var legacyParts = legacyParts(upload);
+            final var numbers = uploadStore.partNumbers(uploadId);
+            for (final int number : legacyParts.keySet()) {
+                numbers.set(number);
+            }
 
-        final int limit = maxParts > 0 ? Math.min(maxParts, 1000) : 1000;
-        final List<MultipartUpload.PartInfo> sorted = upload.parts() == null
-                ? List.of()
-                : upload.parts().stream()
-                        .filter(p -> p.partNumber() > partNumberMarker)
-                        .sorted(Comparator.comparingInt(MultipartUpload.PartInfo::partNumber))
-                        .toList();
-
-        if (sorted.size() <= limit) {
-            return new ListPartsPage(sorted, false, 0);
+            final var page = new ArrayList<MultipartUpload.PartInfo>();
+            for (int number = numbers.nextSetBit(Math.max(0, partNumberMarker) + 1);
+                    number >= 0 && number <= MAX_PART_NUMBER;
+                    number = numbers.nextSetBit(number + 1)) {
+                if (page.size() == limit) {
+                    return new ListPartsPage(upload, page, true, page.getLast().partNumber());
+                }
+                final var stored = uploadStore.readPart(uploadId, number).orElse(null);
+                final var part = stored == null ? legacyParts.get(number) : stored.info();
+                if (part != null) {
+                    page.add(part);
+                }
+            }
+            return new ListPartsPage(upload, page, false, 0);
+        } finally {
+            lock.unlock();
         }
-        final var page = sorted.subList(0, limit);
-        return new ListPartsPage(page, true, page.get(page.size() - 1).partNumber());
     }
 
     // -------------------------------------------------------------------------
@@ -583,27 +589,50 @@ public final class MultipartService {
         }
     }
 
-    /** Replaces or inserts {@code newPart} in the upload state under the upload lock. */
-    private void updateUploadWithPart(
-            final String bucket,
-            final String uploadId,
-            final MultipartUpload.PartInfo newPart) throws IOException {
-        final var lock = locks.lockFor("mp:" + uploadId);
-        lock.writeLock().lock();
-        try {
-            final MultipartUpload current = requireUpload(bucket, uploadId);
-            final var parts = new ArrayList<>(
-                    current.parts() != null ? current.parts() : List.of());
-            parts.removeIf(p -> p.partNumber() == newPart.partNumber());
-            parts.add(newPart);
-            parts.sort(Comparator.comparingInt(MultipartUpload.PartInfo::partNumber));
-            uploadStore.write(new MultipartUpload(
-                    current.uploadId(), current.bucket(), current.key(), current.objectId(),
-                    current.owner(), current.contentType(), current.initiated(),
-                    current.userMetadata(), current.callerObjectId(), parts,
-                    current.tags(), current.contentHeaders()));
-        } finally {
-            lock.writeLock().unlock();
+    private static Map<Integer, MultipartUpload.PartInfo> legacyParts(final MultipartUpload upload) {
+        if (upload.parts() == null || upload.parts().isEmpty()) {
+            return Map.of();
+        }
+        final var parts = new HashMap<Integer, MultipartUpload.PartInfo>();
+        upload.parts().forEach(part -> parts.put(part.partNumber(), part));
+        return parts;
+    }
+
+    private ObjectPayloadStore.WriteResult storePart(final String bucket, final String uploadId, final int partNumber,
+                                                      final InputStream data) throws IOException {
+        try (var staged = partStore.stage(data)) {
+            final var lock = locks.lockFor("mp:" + uploadId).writeLock();
+            lock.lock();
+            try {
+                if (!uploadStore.exists(bucket, uploadId)) {
+                    throw noSuchUpload();
+                }
+                final var previous = uploadStore.readPart(uploadId, partNumber).orElse(null);
+                final Path installed = partStore.install(uploadId, staged);
+                final var result = staged.result();
+                try {
+                    uploadStore.writePart(uploadId, new MultipartUploadStore.StoredPart(
+                            new MultipartUpload.PartInfo(partNumber, result.etag(), result.size(), Instant.now()),
+                            staged.id()));
+                } catch (final IOException | RuntimeException ex) {
+                    try {
+                        Files.deleteIfExists(installed);
+                    } catch (final IOException cleanup) {
+                        ex.addSuppressed(cleanup);
+                    }
+                    throw ex;
+                }
+                if (previous != null) {
+                    try {
+                        Files.deleteIfExists(partStore.payloadPath(uploadId, previous.payloadId()));
+                    } catch (final IOException ex) {
+                        LOG.warn("Failed to clean up replaced part {} for upload '{}'", partNumber, uploadId, ex);
+                    }
+                }
+                return result;
+            } finally {
+                lock.unlock();
+            }
         }
     }
 }

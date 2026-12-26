@@ -17,11 +17,14 @@ import org.midnightbsd.leonardo.storage.layout.StorageLayout;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.UUID;
 
 /**
  * Stores and retrieves multipart upload parts under
@@ -64,7 +67,57 @@ public final class PartStore {
     /** Streams a part directly to its temporary file and calculates its ETag. */
     public ObjectPayloadStore.WriteResult write(
             final String uploadId, final int partNumber, final InputStream data) throws IOException {
-        final Path target = partPath(uploadId, partNumber);
+        return write(partPath(uploadId, partNumber), data);
+    }
+
+    /** Streams outside the upload directory so abort and completion can proceed during the transfer. */
+    public StagedPart stage(final InputStream data) throws IOException {
+        final UUID id = UUID.randomUUID();
+        final Path path = layout.multipartTmpDir().resolve("staged-part-" + id);
+        return new StagedPart(id, path, write(path, data));
+    }
+
+    public static final class StagedPart implements AutoCloseable {
+        private final UUID id;
+        private final Path path;
+        private final ObjectPayloadStore.WriteResult result;
+        private boolean installed;
+
+        private StagedPart(final UUID id, final Path path, final ObjectPayloadStore.WriteResult result) {
+            this.id = id;
+            this.path = path;
+            this.result = result;
+        }
+
+        public UUID id() { return id; }
+        public ObjectPayloadStore.WriteResult result() { return result; }
+
+        @Override
+        public void close() throws IOException {
+            if (!installed) {
+                Files.deleteIfExists(path);
+            }
+        }
+    }
+
+    /** Moves staged bytes into the upload directory before the part record is published. */
+    public Path install(final String uploadId, final StagedPart staged) throws IOException {
+        final Path target = payloadPath(uploadId, staged.id);
+        Files.createDirectories(target.getParent());
+        try {
+            Files.move(staged.path, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (final AtomicMoveNotSupportedException ex) {
+            Files.move(staged.path, target);
+        }
+        staged.installed = true;
+        return target;
+    }
+
+    public Path payloadPath(final String uploadId, final UUID id) {
+        return layout.multipartUploadPartsDir(uploadId).resolve("payload-" + id);
+    }
+
+    private ObjectPayloadStore.WriteResult write(final Path target, final InputStream data) throws IOException {
         final java.security.MessageDigest digest;
         try {
             digest = java.security.MessageDigest.getInstance("MD5");

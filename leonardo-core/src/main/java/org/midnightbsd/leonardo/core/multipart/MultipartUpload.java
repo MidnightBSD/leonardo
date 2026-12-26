@@ -25,8 +25,8 @@ import java.util.Map;
  * so that {@code CompleteMultipartUpload} can assemble the final payload file at
  * a known, stable path.
  *
- * <p>{@code parts} is updated atomically after each successful {@code UploadPart}
- * or {@code UploadPartCopy} call.
+ * <p>{@code parts} holds older inline part records. New parts are committed
+ * individually in the upload's part directory.
  */
 public record MultipartUpload(
         String uploadId,

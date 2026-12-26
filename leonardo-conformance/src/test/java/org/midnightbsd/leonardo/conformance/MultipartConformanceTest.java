@@ -244,6 +244,16 @@ final class MultipartConformanceTest extends ConformanceBase {
         assertThat(parts.parts().get(1).partNumber()).isEqualTo(2);
         assertThat(parts.parts().get(1).eTag()).isEqualTo(e2);
 
+        final var firstPage = s3.listParts(r -> r.bucket(bucket).key(KEY).uploadId(uploadId).maxParts(1));
+        assertThat(firstPage.parts()).hasSize(1);
+        assertThat(firstPage.parts().getFirst().eTag()).isEqualTo(e1);
+        assertThat(firstPage.isTruncated()).isTrue();
+        final var nextPage = s3.listParts(r -> r.bucket(bucket).key(KEY).uploadId(uploadId).maxParts(1)
+                .partNumberMarker(firstPage.nextPartNumberMarker()));
+        assertThat(nextPage.parts()).hasSize(1);
+        assertThat(nextPage.parts().getFirst().eTag()).isEqualTo(e2);
+        assertThat(nextPage.isTruncated()).isFalse();
+
         s3.abortMultipartUpload(r -> r.bucket(bucket).key(KEY).uploadId(uploadId));
     }
 
