@@ -251,9 +251,9 @@ public final class ObjectController {
             final int partNumberMarker,
             final int maxParts) {
         try {
-            final var upload = multipartService.getUpload(bucket, uploadId);
             final MultipartService.ListPartsPage page =
                     multipartService.listParts(bucket, key, uploadId, partNumberMarker, maxParts);
+            final var upload = page.upload();
             final var partEntries = page.parts().stream()
                     .map(p -> new S3Xml.PartEntry(
                             p.partNumber(), p.lastModified(), p.etag(), p.size()))
@@ -267,6 +267,9 @@ public final class ObjectController {
             return HttpResponse.ok(xml).contentType(MediaType.APPLICATION_XML);
         } catch (final S3Exception ex) {
             return BucketController.s3Error(ex);
+        } catch (final IOException ex) {
+            LOG.error("ListParts '{}/{}' failed", bucket, key, ex);
+            return BucketController.internalError();
         }
     }
 

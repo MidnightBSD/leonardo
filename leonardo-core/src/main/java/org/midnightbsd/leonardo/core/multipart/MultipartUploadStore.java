@@ -23,10 +23,15 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Reads and writes in-progress multipart upload state as YAML files under
@@ -36,6 +41,7 @@ import java.util.Optional;
 public final class MultipartUploadStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(MultipartUploadStore.class);
+    private static final Pattern PART_METADATA_NAME = Pattern.compile("part-([0-9]{5})\\.yaml");
 
     private final StorageLayout layout;
     private final AtomicFileWriter writer;
@@ -50,10 +56,53 @@ public final class MultipartUploadStore {
 
     /** Writes (or overwrites) the upload state YAML atomically. */
     public void write(final MultipartUpload upload) throws IOException {
-        final Path target = layout.multipartUploadMetaFile(upload.bucket(), upload.uploadId());
+        writeYaml(layout.multipartUploadMetaFile(upload.bucket(), upload.uploadId()), upload);
+    }
+
+    /** The part record is the commit point for a new or replacement payload. */
+    record StoredPart(MultipartUpload.PartInfo info, UUID payloadId) {}
+
+    void writePart(final String uploadId, final StoredPart part) throws IOException {
+        writeYaml(partMetadataPath(uploadId, part.info().partNumber()), part);
+    }
+
+    Optional<StoredPart> readPart(final String uploadId, final int partNumber) throws IOException {
+        final Path path = partMetadataPath(uploadId, partNumber);
+        try (var input = Files.newInputStream(path)) {
+            final StoredPart part = yaml.readValue(input, StoredPart.class);
+            if (part == null || part.info() == null || part.info().partNumber() != partNumber || part.payloadId() == null) {
+                throw new IOException("Invalid metadata for multipart part " + partNumber);
+            }
+            return Optional.of(part);
+        } catch (final NoSuchFileException ex) {
+            return Optional.empty();
+        }
+    }
+
+    /** Reads filenames only. Callers deserialize the records needed for their page. */
+    BitSet partNumbers(final String uploadId) throws IOException {
+        final var numbers = new BitSet();
+        try (DirectoryStream<Path> paths = Files.newDirectoryStream(layout.multipartUploadPartsDir(uploadId), "part-*.yaml")) {
+            for (final Path path : paths) {
+                final var match = PART_METADATA_NAME.matcher(path.getFileName().toString());
+                if (match.matches()) {
+                    numbers.set(Integer.parseInt(match.group(1)));
+                }
+            }
+        } catch (final NoSuchFileException ex) {
+            // A new upload has no part directory until its first part commits.
+        }
+        return numbers;
+    }
+
+    private Path partMetadataPath(final String uploadId, final int partNumber) {
+        return layout.multipartUploadPartsDir(uploadId).resolve(String.format(Locale.ROOT, "part-%05d.yaml", partNumber));
+    }
+
+    private void writeYaml(final Path target, final Object value) throws IOException {
         writer.write(target, out -> {
             try {
-                yaml.writeValue(out, upload);
+                yaml.writeValue(out, value);
             } catch (final IOException ex) {
                 throw new UncheckedIOException(ex);
             }
@@ -63,9 +112,10 @@ public final class MultipartUploadStore {
     /** Reads upload state. Returns empty if the YAML does not exist. */
     public Optional<MultipartUpload> read(final String bucket, final String uploadId) {
         final Path path = layout.multipartUploadMetaFile(bucket, uploadId);
-        if (!Files.exists(path)) return Optional.empty();
-        try {
-            return Optional.of(yaml.readValue(path.toFile(), MultipartUpload.class));
+        try (var input = Files.newInputStream(path)) {
+            return Optional.of(yaml.readValue(input, MultipartUpload.class));
+        } catch (final NoSuchFileException ex) {
+            return Optional.empty();
         } catch (final IOException ex) {
             LOG.warn("Failed to read upload metadata '{}/{}': {}", bucket, uploadId, ex.getMessage());
             return Optional.empty();
