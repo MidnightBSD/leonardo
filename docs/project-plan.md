@@ -271,6 +271,7 @@ leonardo/
 - **Atomic writes**: every YAML write goes to `<file>.tmp`, then `fsync(tmp)`, then `rename(tmp, file)`, then `fsync(dir)`. This is the only way to make YAML metadata crash-safe on a POSIX filesystem.
 - **Payload writes**: stream to `tmp/multipart/<upload-id>/...` or `tmp/<random>`, then `fsync` + `rename` into `data/<object-id>`. ZFS makes this cheap; NFS users get correct semantics but slower fsync.
 - **Multipart parts** use an individual record and payload beneath `tmp/multipart/<upload-id>/`. The part record is committed after its payload is installed. Uploads created on older versions can still list, replace, and complete their inline parts. Complete or abort uploads with newly recorded parts before downgrading to a release that only reads inline records.
+- **Multipart upload listing** caches the key, upload ID, owner, and initiation time for each active upload under a shared memory budget. A cache miss scans upload manifests for those fields and keeps one page of results plus one lookahead entry. Creating, completing, or aborting an upload updates the cache.
 
 ### Threading
 - Netty event loops handle I/O.

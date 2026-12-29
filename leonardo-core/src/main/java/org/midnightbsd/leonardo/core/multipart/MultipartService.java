@@ -38,7 +38,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeSet;
+import java.util.TreeMap;
 import java.util.regex.Pattern;
 
 /**
@@ -131,7 +131,13 @@ public final class MultipartService {
                 tags != null && !tags.isEmpty() ? tags : null,
                 contentHeaders);
 
-        uploadStore.write(upload);
+        final var lock = locks.lockFor("mp:" + uploadId).writeLock();
+        lock.lock();
+        try {
+            uploadStore.write(upload);
+        } finally {
+            lock.unlock();
+        }
         return uploadId;
     }
 
@@ -309,7 +315,7 @@ public final class MultipartService {
             }
 
             // Claim the upload: from here on it no longer exists for other callers.
-            uploadStore.delete(bucket, uploadId);
+            uploadStore.delete(upload);
         } finally {
             uploadLock.writeLock().unlock();
         }
@@ -355,8 +361,8 @@ public final class MultipartService {
         final var lock = locks.lockFor("mp:" + uploadId);
         lock.writeLock().lock();
         try {
-            requireUpload(bucket, uploadId);
-            uploadStore.delete(bucket, uploadId);
+            final var upload = requireUpload(bucket, uploadId);
+            uploadStore.delete(upload);
         } finally {
             lock.writeLock().unlock();
         }
@@ -373,7 +379,7 @@ public final class MultipartService {
     // -------------------------------------------------------------------------
 
     public record ListUploadsPage(
-            List<MultipartUpload> uploads,
+            List<MultipartUploadStore.UploadSummary> uploads,
             List<String> commonPrefixes,
             boolean truncated,
             String nextKeyMarker,
@@ -392,48 +398,98 @@ public final class MultipartService {
             final int maxUploads) throws IOException {
         ensureBucketExists(bucket);
 
-        final List<MultipartUpload> all = uploadStore.listAll(bucket);
-        all.sort(Comparator.comparing(MultipartUpload::key)
-                .thenComparing(MultipartUpload::uploadId));
-
         final int limit = maxUploads > 0 ? Math.min(maxUploads, 1000) : 1000;
-        final var result      = new ArrayList<MultipartUpload>();
-        final var commonPfxs  = new TreeSet<String>();
-        boolean truncated     = false;
-        String nextKeyMkr     = null;
-        String nextUploadMkr  = null;
-
-        for (final MultipartUpload u : all) {
-            if (keyMarker != null && !keyMarker.isEmpty()) {
-                final int cmp = u.key().compareTo(keyMarker);
-                if (cmp < 0) continue;
-                if (cmp == 0) {
-                    if (uploadIdMarker != null && !uploadIdMarker.isEmpty()
-                            && u.uploadId().compareTo(uploadIdMarker) <= 0) continue;
+        final var page = new UploadPageBuilder(prefix, delimiter, keyMarker, uploadIdMarker, limit);
+        final var indexed = uploadStore.indexedUploads(bucket);
+        if (indexed == null) {
+            uploadStore.scanUploads(bucket, page::add);
+        } else {
+            for (final var upload : indexed.tailMap(page.start(), true).values()) {
+                if (!upload.key().startsWith(page.prefix)) {
+                    break;
+                }
+                page.add(upload);
+                if (page.hasLookahead()) {
+                    break;
                 }
             }
-            if (prefix != null && !prefix.isEmpty() && !u.key().startsWith(prefix)) continue;
+        }
+        return page.toPage();
+    }
 
-            if (delimiter != null && !delimiter.isEmpty()) {
-                final String afterPrefix = prefix != null ? u.key().substring(prefix.length()) : u.key();
-                final int idx = afterPrefix.indexOf(delimiter);
-                if (idx >= 0) {
-                    commonPfxs.add((prefix != null ? prefix : "") + afterPrefix.substring(0, idx + delimiter.length()));
-                    continue;
-                }
-            }
+    private static final class UploadPageBuilder {
+        private final String prefix;
+        private final String delimiter;
+        private final String keyMarker;
+        private final String uploadIdMarker;
+        private final int limit;
+        // Null values represent common prefixes. An unsorted scan retains at
+        // most one page plus one entry to detect truncation.
+        private final TreeMap<MultipartUploadIndex.Cursor, MultipartUploadStore.UploadSummary> entries =
+                new TreeMap<>();
 
-            if (result.size() >= limit) {
-                truncated = true;
-                nextKeyMkr    = u.key();
-                nextUploadMkr = u.uploadId();
-                break;
-            }
-            result.add(u);
+        private UploadPageBuilder(final String prefix, final String delimiter, final String keyMarker,
+                                  final String uploadIdMarker, final int limit) {
+            this.prefix = prefix == null ? "" : prefix;
+            this.delimiter = delimiter;
+            this.keyMarker = keyMarker == null ? "" : keyMarker;
+            this.uploadIdMarker = uploadIdMarker == null ? "" : uploadIdMarker;
+            this.limit = limit;
         }
 
-        return new ListUploadsPage(result, new ArrayList<>(commonPfxs),
-                truncated, nextKeyMkr, nextUploadMkr);
+        private MultipartUploadIndex.Cursor start() {
+            if (!keyMarker.isEmpty() && keyMarker.compareTo(prefix) >= 0) {
+                return new MultipartUploadIndex.Cursor(keyMarker, uploadIdMarker);
+            }
+            return new MultipartUploadIndex.Cursor(prefix, "");
+        }
+
+        private void add(final MultipartUploadStore.UploadSummary upload) {
+            if (!upload.key().startsWith(prefix)) {
+                return;
+            }
+            final int delimiterAt = delimiter == null || delimiter.isEmpty()
+                    ? -1 : upload.key().indexOf(delimiter, prefix.length());
+            final boolean grouped = delimiterAt >= 0;
+            final String key = grouped ? upload.key().substring(0, delimiterAt + delimiter.length()) : upload.key();
+            final int afterMarker = keyMarker.isEmpty() ? 1 : key.compareTo(keyMarker);
+            if (afterMarker < 0 || (afterMarker == 0 && (grouped || uploadIdMarker.isEmpty()
+                    || upload.uploadId().compareTo(uploadIdMarker) <= 0))) {
+                return;
+            }
+            final var cursor = grouped ? new MultipartUploadIndex.Cursor(key, "") : upload.cursor();
+            if (hasLookahead() && cursor.compareTo(entries.lastKey()) >= 0) {
+                return;
+            }
+            entries.put(cursor, grouped ? null : upload);
+            if (entries.size() > limit + 1) {
+                entries.pollLastEntry();
+            }
+        }
+
+        private boolean hasLookahead() {
+            return entries.size() > limit;
+        }
+
+        private ListUploadsPage toPage() {
+            final boolean truncated = hasLookahead();
+            if (truncated) {
+                entries.pollLastEntry();
+            }
+            final var uploads = new ArrayList<MultipartUploadStore.UploadSummary>();
+            final var commonPrefixes = new ArrayList<String>();
+            entries.forEach((cursor, upload) -> {
+                if (upload == null) {
+                    commonPrefixes.add(cursor.key());
+                } else {
+                    uploads.add(upload);
+                }
+            });
+            final var last = truncated ? entries.lastEntry() : null;
+            return new ListUploadsPage(uploads, commonPrefixes, truncated,
+                    last == null ? null : last.getKey().key(),
+                    last == null || last.getValue() == null ? null : last.getKey().uploadId());
+        }
     }
 
     // -------------------------------------------------------------------------
