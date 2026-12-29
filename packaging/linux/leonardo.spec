@@ -1,5 +1,5 @@
 Name: leonardo
-Version: 0.1.3
+Version: 0.1.4
 Release: 1%{?dist}
 Summary: S3-compatible object storage server
 License: Apache-2.0
@@ -69,6 +69,12 @@ chmod 0750 /var/lib/leonardo /var/log/leonardo
 %ghost %attr(0750,leonardo,leonardo) /var/log/leonardo
 
 %changelog
+* Tue Dec 29 2026 Lucas Holt <luke@foolishgames.com> - 0.1.4-1
+- Index object and version listings to speed up prefix queries and pagination.
+- Bound DeleteObjects requests to 1,000 entries and reuse bucket metadata.
+- Store multipart metadata per part to speed up uploads and ListParts.
+- Cache multipart upload summaries and fix ListMultipartUploads pagination.
+
 * Sun Nov 01 2026 Lucas Holt <luke@foolishgames.com> - 0.1.3-1
 - Fix CreateBucket/PutObject failing with fsync_on_write enabled (ClosedChannelException)
 - Hide delete-marker keys from ListObjects; emit VersionId null for unversioned objects

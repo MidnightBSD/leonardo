@@ -46,10 +46,10 @@ final class MultipartPartStorageTest {
         layout = new StorageLayout(tempDir);
         final var writer = new AtomicFileWriter(false);
         final var buckets = new BucketMetadataStore(layout, writer);
-        bucketService = new BucketService(buckets, layout, "us-east-1");
+        uploads = new MultipartUploadStore(layout, writer);
+        bucketService = new BucketService(buckets, layout, uploads, "us-east-1");
         bucketService.createBucket("bucket", "owner", null, false);
         final var objects = new ObjectMetadataStore(layout, writer);
-        uploads = new MultipartUploadStore(layout, writer);
         parts = new PartStore(layout, writer);
         payloads = new ObjectPayloadStore(layout, writer);
         service = new MultipartService(uploads, parts, payloads, objects, buckets,

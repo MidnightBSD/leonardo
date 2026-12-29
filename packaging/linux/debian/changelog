@@ -1,3 +1,12 @@
+leonardo (0.1.4-1) unstable; urgency=medium
+
+  * Index object and version listings to speed up prefix queries and pagination.
+  * Bound DeleteObjects requests to 1,000 entries and reuse bucket metadata.
+  * Store multipart metadata per part to speed up uploads and ListParts.
+  * Cache multipart upload summaries and fix ListMultipartUploads pagination.
+
+ -- Lucas Holt <luke@foolishgames.com>  Tue, 29 Dec 2026 06:22:26 +0000
+
 leonardo (0.1.3-1) unstable; urgency=medium
 
   * Fix CreateBucket and PutObject failing with fsync_on_write enabled

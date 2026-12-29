@@ -33,7 +33,6 @@ import java.time.Instant;
 import java.util.BitSet;
 import java.util.Locale;
 import java.util.NavigableMap;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -159,6 +158,11 @@ public final class MultipartUploadStore {
 
     NavigableMap<MultipartUploadIndex.Cursor, UploadSummary> indexedUploads(final String bucket) {
         return index.get(bucket, directoryId(bucket));
+    }
+
+    /** Clears listings when a bucket changes, even if its directory identity is reused. */
+    public void invalidateListing(final String bucket) {
+        index.invalidate(bucket);
     }
 
     /** Visits lightweight records and warms the cache when a scan completes without concurrent mutations. */

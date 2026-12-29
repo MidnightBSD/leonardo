@@ -14,6 +14,7 @@ package org.midnightbsd.leonardo.core.bucket;
 import io.micronaut.context.annotation.Value;
 import jakarta.inject.Singleton;
 import org.midnightbsd.leonardo.core.S3Exception;
+import org.midnightbsd.leonardo.core.multipart.MultipartUploadStore;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
 
 import java.io.IOException;
@@ -37,14 +38,17 @@ public final class BucketService {
 
     private final BucketMetadataStore store;
     private final StorageLayout layout;
+    private final MultipartUploadStore uploads;
     private final String defaultRegion;
 
     public BucketService(
             final BucketMetadataStore store,
             final StorageLayout layout,
+            final MultipartUploadStore uploads,
             @Value("${leonardo.server.region:us-east-1}") final String defaultRegion) {
         this.store = store;
         this.layout = layout;
+        this.uploads = uploads;
         this.defaultRegion = defaultRegion;
     }
 
@@ -83,6 +87,7 @@ public final class BucketService {
             if (store.exists(name)) {
                 throw S3Exception.bucketAlreadyExists(name);
             }
+            uploads.invalidateListing(name);
 
             // Create directory structure: _meta/objects, _meta/uploads, data
             Files.createDirectories(layout.bucketObjectsMetaDir(name));
@@ -129,8 +134,11 @@ public final class BucketService {
             if (!store.isEmpty(name)) {
                 throw S3Exception.bucketNotEmpty(name);
             }
-            // Delete entire bucket directory tree
-            deleteTree(layout.bucketDir(name));
+            try {
+                deleteTree(layout.bucketDir(name));
+            } finally {
+                uploads.invalidateListing(name);
+            }
         } finally {
             lock.unlock();
         }
