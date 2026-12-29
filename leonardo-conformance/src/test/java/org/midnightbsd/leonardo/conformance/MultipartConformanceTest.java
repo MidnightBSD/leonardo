@@ -218,6 +218,48 @@ final class MultipartConformanceTest extends ConformanceBase {
         s3.abortMultipartUpload(r -> r.bucket(bucket).key("obj-2").uploadId(upload2));
     }
 
+    @Test
+    void listMultipartUploadsResumesWithinAKeyAndAfterACommonPrefix() {
+        final var uploads = new java.util.ArrayList<MultipartUpload>();
+        try {
+            for (final String key : List.of("a", "a", "dir/a", "dir/b", "z")) {
+                final String id = s3.createMultipartUpload(r -> r.bucket(bucket).key(key)).uploadId();
+                uploads.add(MultipartUpload.builder().key(key).uploadId(id).build());
+            }
+            final var sameKey = uploads.stream().filter(upload -> upload.key().equals("a"))
+                    .map(MultipartUpload::uploadId).sorted().toList();
+            final var first = s3.listMultipartUploads(r -> r.bucket(bucket).delimiter("/").maxUploads(1));
+            assertThat(first.uploads()).extracting(MultipartUpload::uploadId).containsExactly(sameKey.get(0));
+            assertThat(first.nextKeyMarker()).isEqualTo("a");
+            assertThat(first.nextUploadIdMarker()).isEqualTo(sameKey.get(0));
+
+            final var second = s3.listMultipartUploads(r -> r.bucket(bucket).delimiter("/").maxUploads(1)
+                    .keyMarker(first.nextKeyMarker()).uploadIdMarker(first.nextUploadIdMarker()));
+            assertThat(second.uploads()).extracting(MultipartUpload::uploadId).containsExactly(sameKey.get(1));
+            assertThat(second.isTruncated()).isTrue();
+
+            final var grouped = s3.listMultipartUploads(r -> r.bucket(bucket).delimiter("/").maxUploads(1)
+                    .keyMarker(second.nextKeyMarker()).uploadIdMarker(second.nextUploadIdMarker()));
+            assertThat(grouped.commonPrefixes()).extracting(p -> p.prefix()).containsExactly("dir/");
+            assertThat(grouped.uploads()).isEmpty();
+            assertThat(grouped.nextKeyMarker()).isEqualTo("dir/");
+            assertThat(grouped.isTruncated()).isTrue();
+
+            final var last = s3.listMultipartUploads(r -> r.bucket(bucket).delimiter("/").maxUploads(1)
+                    .keyMarker(grouped.nextKeyMarker()));
+            assertThat(last.uploads()).extracting(MultipartUpload::key).containsExactly("z");
+            assertThat(last.commonPrefixes()).isEmpty();
+            assertThat(last.isTruncated()).isFalse();
+
+            final var keyOnly = s3.listMultipartUploads(r -> r.bucket(bucket).keyMarker("a"));
+            assertThat(keyOnly.uploads()).extracting(MultipartUpload::key).containsExactly("dir/a", "dir/b", "z");
+        } finally {
+            for (final var upload : uploads) {
+                s3.abortMultipartUpload(r -> r.bucket(bucket).key(upload.key()).uploadId(upload.uploadId()));
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // ListParts
     // -------------------------------------------------------------------------

@@ -37,6 +37,7 @@ final class MultipartPartStorageTest {
     private StorageLayout layout;
     private MultipartService service;
     private MultipartUploadStore uploads;
+    private BucketService bucketService;
     private PartStore parts;
     private ObjectPayloadStore payloads;
 
@@ -45,7 +46,8 @@ final class MultipartPartStorageTest {
         layout = new StorageLayout(tempDir);
         final var writer = new AtomicFileWriter(false);
         final var buckets = new BucketMetadataStore(layout, writer);
-        new BucketService(buckets, layout, "us-east-1").createBucket("bucket", "owner", null, false);
+        bucketService = new BucketService(buckets, layout, "us-east-1");
+        bucketService.createBucket("bucket", "owner", null, false);
         final var objects = new ObjectMetadataStore(layout, writer);
         uploads = new MultipartUploadStore(layout, writer);
         parts = new PartStore(layout, writer);
@@ -121,5 +123,21 @@ final class MultipartPartStorageTest {
         try (var paths = Files.list(layout.multipartTmpDir())) {
             assertThat(paths).isEmpty();
         }
+    }
+
+    @Test
+    void uploadListingTracksCreatesAndAbortsAndDropsARecreatedBucketsEntries() throws Exception {
+        final String first = service.createMultipartUpload("bucket", "one", "owner", null, null, null);
+        assertThat(service.listMultipartUploads("bucket", null, null, null, null, 10).uploads())
+                .extracting(MultipartUploadStore.UploadSummary::uploadId).containsExactly(first);
+
+        final String second = service.createMultipartUpload("bucket", "two", "owner", null, null, null);
+        service.abortMultipartUpload("bucket", "one", first);
+        assertThat(service.listMultipartUploads("bucket", null, null, null, null, 10).uploads())
+                .extracting(MultipartUploadStore.UploadSummary::uploadId).containsExactly(second);
+
+        bucketService.deleteBucket("bucket");
+        bucketService.createBucket("bucket", "new-owner", null, false);
+        assertThat(service.listMultipartUploads("bucket", null, null, null, null, 10).uploads()).isEmpty();
     }
 }

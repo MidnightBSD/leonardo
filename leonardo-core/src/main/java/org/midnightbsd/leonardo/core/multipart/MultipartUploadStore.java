@@ -11,7 +11,9 @@
  */
 package org.midnightbsd.leonardo.core.multipart;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import jakarta.inject.Singleton;
 import org.midnightbsd.leonardo.storage.AtomicFileWriter;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
@@ -21,16 +23,20 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Instant;
 import java.util.BitSet;
-import java.util.List;
 import java.util.Locale;
+import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -46,6 +52,9 @@ public final class MultipartUploadStore {
     private final StorageLayout layout;
     private final AtomicFileWriter writer;
     private final ObjectMapper yaml = YamlMappers.get();
+    private final ObjectReader summaryReader = yaml.readerFor(UploadSummary.class)
+            .without(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+    private final MultipartUploadIndex index = new MultipartUploadIndex();
 
     public MultipartUploadStore(
             final StorageLayout layout,
@@ -56,7 +65,9 @@ public final class MultipartUploadStore {
 
     /** Writes (or overwrites) the upload state YAML atomically. */
     public void write(final MultipartUpload upload) throws IOException {
+        final var before = directoryId(upload.bucket());
         writeYaml(layout.multipartUploadMetaFile(upload.bucket(), upload.uploadId()), upload);
+        index.update(upload.bucket(), before, directoryId(upload.bucket()), summary(upload), true);
     }
 
     /** The part record is the commit point for a new or replacement payload. */
@@ -128,24 +139,84 @@ public final class MultipartUploadStore {
     }
 
     /** Deletes the upload state YAML. Silently succeeds if it does not exist. */
-    public void delete(final String bucket, final String uploadId) throws IOException {
-        Files.deleteIfExists(layout.multipartUploadMetaFile(bucket, uploadId));
+    void delete(final MultipartUpload upload) throws IOException {
+        final String bucket = upload.bucket();
+        final var before = directoryId(bucket);
+        Files.deleteIfExists(layout.multipartUploadMetaFile(bucket, upload.uploadId()));
+        index.update(bucket, before, directoryId(bucket), summary(upload), false);
     }
 
-    /** Lists all in-progress uploads for {@code bucket}. */
-    public List<MultipartUpload> listAll(final String bucket) throws IOException {
+    /** Only the fields required by the bucket's upload listing. */
+    public record UploadSummary(String key, String uploadId, String owner, Instant initiated) {
+        MultipartUploadIndex.Cursor cursor() {
+            return new MultipartUploadIndex.Cursor(key, uploadId);
+        }
+    }
+
+    private static UploadSummary summary(final MultipartUpload upload) {
+        return new UploadSummary(upload.key(), upload.uploadId(), upload.owner(), upload.initiated());
+    }
+
+    NavigableMap<MultipartUploadIndex.Cursor, UploadSummary> indexedUploads(final String bucket) {
+        return index.get(bucket, directoryId(bucket));
+    }
+
+    /** Visits lightweight records and warms the cache when a scan completes without concurrent mutations. */
+    void scanUploads(final String bucket, final Consumer<UploadSummary> visit) throws IOException {
         final Path uploadsDir = layout.bucketUploadsMetaDir(bucket);
-        final var uploads = new ArrayList<MultipartUpload>();
-        if (!Files.exists(uploadsDir)) return uploads;
-        try (DirectoryStream<Path> ds = Files.newDirectoryStream(uploadsDir, "*.yaml")) {
-            for (final Path p : ds) {
-                try {
-                    uploads.add(yaml.readValue(p.toFile(), MultipartUpload.class));
-                } catch (final IOException ex) {
-                    LOG.warn("Skipping unreadable upload metadata '{}': {}", p, ex.getMessage());
+        final var build = index.start(bucket, directoryId(bucket));
+        boolean complete = false;
+        try {
+            boolean skipped = false;
+            try (DirectoryStream<Path> paths = Files.newDirectoryStream(uploadsDir, "*.yaml")) {
+                for (final Path path : paths) {
+                    final var upload = readSummary(path);
+                    if (upload == null) {
+                        skipped = true;
+                        continue;
+                    }
+                    if (build != null) {
+                        build.add(upload);
+                    }
+                    visit.accept(upload);
                 }
+            } catch (final NoSuchFileException ex) {
+                return;
+            } catch (final DirectoryIteratorException ex) {
+                throw ex.getCause();
+            }
+            complete = !skipped;
+        } finally {
+            if (build != null) {
+                index.finish(build, complete, directoryId(bucket));
             }
         }
-        return uploads;
+    }
+
+    private UploadSummary readSummary(final Path path) {
+        try (var input = Files.newInputStream(path)) {
+            final UploadSummary upload = summaryReader.readValue(input);
+            if (upload == null || upload.key() == null || upload.initiated() == null
+                    || !MultipartService.isWellFormedUploadId(upload.uploadId())
+                    || !path.getFileName().toString().equals(upload.uploadId() + ".yaml")) {
+                throw new IOException("Invalid upload listing metadata");
+            }
+            return upload;
+        } catch (final NoSuchFileException ex) {
+            return null;
+        } catch (final IOException ex) {
+            LOG.warn("Skipping unreadable upload metadata '{}': {}", path, ex.getMessage());
+            return null;
+        }
+    }
+
+    private MultipartUploadIndex.DirectoryId directoryId(final String bucket) {
+        try {
+            final var attrs = Files.readAttributes(layout.bucketUploadsMetaDir(bucket), BasicFileAttributes.class);
+            final Object fileKey = attrs.fileKey();
+            return fileKey == null ? null : new MultipartUploadIndex.DirectoryId(fileKey, attrs.creationTime());
+        } catch (final IOException ex) {
+            return null;
+        }
     }
 }
