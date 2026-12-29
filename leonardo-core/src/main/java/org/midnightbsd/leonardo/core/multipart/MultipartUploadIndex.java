@@ -59,12 +59,14 @@ final class MultipartUploadIndex {
         }
     }
 
+    synchronized void invalidate(final String bucket) {
+        markBuildChanged(bucket);
+        buckets.remove(bucket);
+    }
+
     synchronized void update(final String bucket, final DirectoryId before, final DirectoryId after,
                              final UploadSummary upload, final boolean present) {
-        if (active != null && active.bucket.equals(bucket)) {
-            active.changed = true;
-        }
-
+        markBuildChanged(bucket);
         final var cached = buckets.get(bucket);
         if (cached == null) {
             return;
@@ -88,6 +90,12 @@ final class MultipartUploadIndex {
             }
         }
         trim();
+    }
+
+    private void markBuildChanged(final String bucket) {
+        if (active != null && active.bucket.equals(bucket)) {
+            active.changed = true;
+        }
     }
 
     private void trim() {

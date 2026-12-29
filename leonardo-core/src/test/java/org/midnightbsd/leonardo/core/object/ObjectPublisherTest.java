@@ -11,6 +11,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.midnightbsd.leonardo.core.bucket.BucketMetadata;
 import org.midnightbsd.leonardo.core.bucket.BucketMetadataStore;
 import org.midnightbsd.leonardo.core.bucket.BucketService;
+import org.midnightbsd.leonardo.core.multipart.MultipartUploadStore;
 import org.midnightbsd.leonardo.storage.AtomicFileWriter;
 import org.midnightbsd.leonardo.storage.ObjectPayloadStore;
 import org.midnightbsd.leonardo.storage.layout.StorageLayout;
@@ -41,7 +42,7 @@ final class ObjectPublisherTest {
         layout = new StorageLayout(tempDir);
         final AtomicFileWriter writer = new AtomicFileWriter(false);
         bucketStore = new BucketMetadataStore(layout, writer);
-        bucketService = new BucketService(bucketStore, layout, "us-east-1");
+        bucketService = new BucketService(bucketStore, layout, new MultipartUploadStore(layout, writer), "us-east-1");
         bucketService.createBucket("bucket", "owner", null, false);
         metaStore = new ObjectMetadataStore(layout, writer);
         final ObjectPayloadStore payloadStore = new ObjectPayloadStore(layout, writer);
